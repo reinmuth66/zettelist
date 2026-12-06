@@ -189,7 +189,8 @@ Source  isbn:9784xxxxxxxxx    [o] 元のページを開く
 - よく使う操作は小文字 1 文字。大文字は同じ操作の強い版
 - 削除、捨てる、マージだけ確認を 1 回はさむ (`y` で実行、それ以外で中止)
 - 入力欄の中では文字の入力を優先し、操作は `Enter`、`Esc`、`Tab` と zsh 風の編集キーだけ
-- その画面や提案で使えないキーは、押しても何も起きない (メッセージも出さない)。画面の下のキーの案内は、使えるキーだけを出す
+- その画面や提案で使えないキーは、押しても何も起きない (メッセージも出さない)
+- 画面にキーの案内は出さない。キーは `?` の一覧で確かめる
 - キー割り当ては設定ファイル (`[keys]`) で変えられる。形式は builder が決める
 
 どの画面でも共通:
@@ -252,6 +253,7 @@ inbox:
 
 方針だけ決め、細部 (色の割り当て、枠の線、左右の欄の比率、上下の帯の見た目、確認の出し方) は、動く画面ができた段階でスクリーンショットを見ながら利用者と決める。
 
+- TUI と CLI の文言 (エラー、`--help`、出力) は英語にする (ノートの本文は除く)
 - 色は端末の 16 色 (ANSI の色) だけを使う。利用者の端末のテーマにそのまま合わせるため
 - 色は設定 (`[theme]`) で変えられる
 - 色だけに頼らず、記号 (`●`、`*`、`30+`) も必ず添える
@@ -360,9 +362,16 @@ inbox_similarity = 0.0    # inbox で「似ている」と示す近さ。仮の�
 [ui]
 locator = false           # true で TUI の入力欄に位置の欄を出す
 
-[theme]                   # 色の割り当て。ANSI の 16 色の名前で書く。項目は builder が決める
+[theme]                    # 色の割り当て。ANSI の 16 色 (black..white、bright_*、default) の名前で書く
+similar = "cyan"           # cursor, selected, similar, old, dim, header, error, adopted, rejected
+old     = "bright_black"
 
-[keys]                    # キー割り当て。形式は builder が決める
+[keys.common]              # 節は common, inbox, review, failed。動作は Action の snake_case
+down = ["j", "down"]       # 既定のキーを置き換える。1 文字、名前 (space 等)、ctrl-<文字>
+top  = ["g g"]             # 2 つのキーの並びは空白で区切る
+
+[keys.review]
+adopt_with_reason = ["A"]
 ```
 
 - 埋め込み (確認で分かったこと。`docs/superpowers/notes/2026-11-19-omnigraph-check.md`):
@@ -414,9 +423,9 @@ locator = false           # true で TUI の入力欄に位置の欄を出す
 - 待ち行列のファイルの形式と、worker の排他の方法
 - `similarity` の型
 - Hub の埋め込みの持ち方
-- キー割り当ての設定ファイルの形式
+- キー割り当ての設定ファイルの形式 (計画 3 で決定: `[keys.<節>]` (`common`, `inbox`, `review`, `failed`) の下に `<動作の snake_case> = ["..."]` で書く。キーは 1 文字・名前 (`space` `enter` `esc` `tab` `backtab` `up` `down` `left` `right` `backspace`)・`ctrl-<1 文字>`、2 つまでの並びは空白区切り。書いた動作の既定を置き換える)
 - Crossref の `type` と `kind` の対応表、URL のドメインと `kind` の対応表
-- ISBN の書誌検索ページの URL
+- ISBN の書誌検索ページの URL (計画 3 で決定: `https://books.google.com/books?vid=ISBN<ISBN>`)
 
 ## 最初の確認の結果 (2026-11-20)
 

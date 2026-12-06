@@ -61,7 +61,7 @@ pub struct ReviewState {
 }
 
 fn io_err(what: &str, path: &Path, e: std::io::Error) -> Error {
-    Error::Permanent(format!("{what}に失敗しました ({}): {e}", path.display()))
+    Error::Permanent(format!("failed to {what} ({}): {e}", path.display()))
 }
 
 impl ReviewState {
@@ -69,9 +69,9 @@ impl ReviewState {
     pub fn load(path: &Path) -> Result<ReviewState, Error> {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| Error::Permanent(format!("{} を読めません: {e}", path.display()))),
+                .map_err(|e| Error::Permanent(format!("cannot read {}: {e}", path.display()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ReviewState::default()),
-            Err(e) => Err(io_err("読み込み", path, e)),
+            Err(e) => Err(io_err("read", path, e)),
         }
     }
 
@@ -81,12 +81,12 @@ impl ReviewState {
             Some(d) if !d.as_os_str().is_empty() => d,
             _ => Path::new("."),
         };
-        std::fs::create_dir_all(dir).map_err(|e| io_err("ディレクトリの作成", dir, e))?;
+        std::fs::create_dir_all(dir).map_err(|e| io_err("create the directory", dir, e))?;
         let json = serde_json::to_vec_pretty(self)
-            .map_err(|e| Error::Permanent(format!("レビューの状態を JSON にできません: {e}")))?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| io_err("一時ファイルの作成", dir, e))?;
-        tmp.write_all(&json).map_err(|e| io_err("一時ファイルへの書き込み", tmp.path(), e))?;
-        tmp.as_file().sync_all().map_err(|e| io_err("一時ファイルの同期", tmp.path(), e))?;
+            .map_err(|e| Error::Permanent(format!("cannot serialize the review state to JSON: {e}")))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| io_err("create a temporary file", dir, e))?;
+        tmp.write_all(&json).map_err(|e| io_err("write the temporary file", tmp.path(), e))?;
+        tmp.as_file().sync_all().map_err(|e| io_err("sync the temporary file", tmp.path(), e))?;
         tmp.persist(path).map_err(|e| io_err("rename", path, e.error))?;
         Ok(())
     }
@@ -325,7 +325,7 @@ pub fn decide(
 ) -> Result<(), Error> {
     let _lock = lock_review(lock_path)?;
     if !list_proposals(og)?.iter().any(|p| p.key() == key) {
-        return Err(Error::Invalid(format!("提案 '{key}' はありません")));
+        return Err(Error::Invalid(format!("no proposal '{key}'")));
     }
     let mut state = ReviewState::load(state_path)?;
     match decision {
@@ -334,6 +334,121 @@ pub fn decide(
         }
         None => {
             state.decisions.remove(key);
+        }
+    }
+    state.save(state_path)
+}
+
+/// main の Hub の概要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubSummary {
+    pub slug: String,
+    pub title: String,
+}
+
+/// main の Hub を題名の順に返す。
+pub fn hubs(og: &Omnigraph) -> Result<Vec<HubSummary>, Error> {
+    let rows = og.query(
+        MAIN,
+        "query q() { match { $h: Hub } return { $h.slug as slug, $h.title as title } }",
+        json!({}),
+    )?;
+    let mut list: Vec<HubSummary> = rows
+        .iter()
+        .map(|r| HubSummary { slug: text(r, "slug"), title: text(r, "title") })
+        .collect();
+    list.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.slug.cmp(&b.slug)));
+    Ok(list)
+}
+
+/// `rehub` の結果。`unrehub` で元に戻すために使う。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rehubbed {
+    pub old_key: String,
+    pub new_key: String,
+    pub hub: String,
+    pub note: String,
+    pub created: bool,
+    pub previous: Option<Decision>,
+    pub new_previous: Option<Decision>,
+}
+
+/// Hub の提案 `key` を別の Hub `hub` へ選び直す。
+///
+/// `review.lock` を自分で取るので、呼ぶ側は持ったまま呼ばないこと。
+pub fn rehub(og: &Omnigraph, state_path: &Path, lock_path: &Path, key: &str, hub: &str) -> Result<Rehubbed, Error> {
+    let _lock = lock_review(lock_path)?;
+    let proposals = list_proposals(og)?;
+    let Some((old_hub, note)) = proposals.iter().find_map(|p| match p {
+        Proposal::Hub { hub: h, note: n } if p.key() == key => Some((h.clone(), n.clone())),
+        _ => None,
+    }) else {
+        return Err(Error::Invalid(format!("no hub proposal '{key}'")));
+    };
+    let (_, hubs_in_main) = main_nodes(og)?;
+    if !hubs_in_main.contains(hub) {
+        return Err(Error::Invalid(format!("no hub '{hub}'")));
+    }
+    if hub == old_hub {
+        return Err(Error::Invalid("it is the same hub as before".to_string()));
+    }
+    if includes_on(og, MAIN)?.iter().any(|(h, n)| h == hub && n == &note) {
+        return Err(Error::Invalid("the note is already in that hub".to_string()));
+    }
+
+    let mut state = ReviewState::load(state_path)?;
+    let new_proposal = Proposal::Hub { hub: hub.to_string(), note: note.clone() };
+    let new_key = new_proposal.key();
+    let created = !proposals.iter().any(|p| p.key() == new_key);
+    if created {
+        ensure_review(og)?;
+        og.load(REVIEW, &[new_proposal.line(None)])?;
+    }
+    let previous = state.decisions.get(key).cloned();
+    let new_previous = state.decisions.get(&new_key).cloned();
+    state.decisions.insert(key.to_string(), Decision::Reject);
+    state.decisions.insert(new_key.clone(), Decision::Adopt { reason: None });
+    state.save(state_path)?;
+    Ok(Rehubbed {
+        old_key: key.to_string(),
+        new_key,
+        hub: hub.to_string(),
+        note,
+        created,
+        previous,
+        new_previous,
+    })
+}
+
+/// `rehub` を取り消して、元の状態に戻す。
+///
+/// `review.lock` を自分で取るので、呼ぶ側は持ったまま呼ばないこと。
+pub fn unrehub(og: &Omnigraph, state_path: &Path, lock_path: &Path, r: &Rehubbed) -> Result<(), Error> {
+    let _lock = lock_review(lock_path)?;
+    if r.created {
+        delete_from_review(
+            og,
+            &Proposal::Hub {
+                hub: r.hub.clone(),
+                note: r.note.clone(),
+            },
+        )?;
+    }
+    let mut state = ReviewState::load(state_path)?;
+    match &r.new_previous {
+        Some(d) => {
+            state.decisions.insert(r.new_key.clone(), d.clone());
+        }
+        None => {
+            state.decisions.remove(&r.new_key);
+        }
+    }
+    match &r.previous {
+        Some(d) => {
+            state.decisions.insert(r.old_key.clone(), d.clone());
+        }
+        None => {
+            state.decisions.remove(&r.old_key);
         }
     }
     state.save(state_path)
