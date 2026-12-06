@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build release binary
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Verify architecture and dynamic libraries
+        run: |
+          BIN="target/aarch64-apple-darwin/release/zl"
+          file "$BIN"
+          file "$BIN" | grep -q 'arm64'
+          otool -L "$BIN"
+          NON_SYSTEM=$(otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/)' || true)
+          if [ -n "$NON_SYSTEM" ]; then
+            echo "Unexpected dynamic libraries linked:" >&2
+            echo "$NON_SYSTEM" >&2
+            exit 1
+          fi
+
+      - name: Package release archive
+        run: |
+          COPYFILE_DISABLE=1 tar -C target/aarch64-apple-darwin/release -czf zettelist-macos-arm64.tar.gz zl
+          tar -tzf zettelist-macos-arm64.tar.gz
+          shasum -a 256 zettelist-macos-arm64.tar.gz > zettelist-macos-arm64.sha256
+          cat zettelist-macos-arm64.sha256
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            zettelist-macos-arm64.tar.gz \
+            zettelist-macos-arm64.sha256 \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
