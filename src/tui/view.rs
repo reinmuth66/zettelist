@@ -3,12 +3,12 @@ use crate::queue::Job;
 use crate::review::{Decision, Proposal};
 use crate::tui::app::{App, MessageKind, WriteField, WriteForm};
 use crate::tui::keys::Screen;
-use crate::tui::text::{short_date, truncate};
+use crate::tui::text::{slash_date, truncate};
 use chrono::Utc;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -128,9 +128,6 @@ pub fn draw(frame: &mut Frame, app: &App) {
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
-    let style = Style::default()
-        .fg(app.settings().theme.header)
-        .add_modifier(Modifier::BOLD);
     if app.screen() == Screen::Review {
         let (links, hubs) = app.review_counts();
         let left = format!(
@@ -153,43 +150,61 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             left
         };
-        frame.render_widget(Paragraph::new(text).style(style), area);
+        frame.render_widget(Paragraph::new(text), area);
         return;
     }
     let now = Utc::now();
-    let text = format!(
-        "inbox {} (30+ days {})     review {}     failed {}",
-        app.inbox().len(),
-        app.old_count(now),
-        app.review_count(),
-        app.failed_count()
-    );
-    frame.render_widget(Paragraph::new(text).style(style), area);
+    let mut parts = vec![format!("inbox {}", app.inbox().len())];
+    let old = app.old_count(now);
+    if old > 0 {
+        parts.push(format!("30+ days {old}"));
+    }
+    let review = app.review_count();
+    if review > 0 {
+        parts.push(format!("review {review}"));
+    }
+    let failed = app.failed_count();
+    if failed > 0 {
+        parts.push(format!("failed {failed}"));
+    }
+    frame.render_widget(Paragraph::new(parts.join(" · ")), area);
+}
+
+fn split_two_columns(area: Rect) -> (Rect, Rect, Rect) {
+    let cols = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .split(area);
+    (cols[0], cols[1], cols[2])
+}
+
+fn draw_vertical_divider(frame: &mut Frame, area: Rect) {
+    frame.render_widget(Block::default().borders(Borders::LEFT), area);
 }
 
 fn draw_inbox(frame: &mut Frame, app: &App, area: Rect) {
     if area.width < 80 {
         draw_inbox_list(frame, app, area);
     } else {
-        let cols = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
-        draw_inbox_list(frame, app, cols[0]);
-        draw_inbox_detail(frame, app, cols[1]);
+        let (left, div, right) = split_two_columns(area);
+        draw_inbox_list(frame, app, left);
+        draw_vertical_divider(frame, div);
+        draw_inbox_detail(frame, app, right);
     }
 }
 
 fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.settings().theme;
-    let block = Block::bordered();
 
     if app.inbox().is_empty() {
-        let empty = Paragraph::new("Inbox is empty")
-            .style(Style::default().fg(theme.dim))
-            .block(block);
+        let empty = Paragraph::new("Inbox is empty").style(Style::default().fg(theme.dim));
         frame.render_widget(empty, area);
         return;
     }
 
-    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_w = area.width as usize;
     let now = Utc::now();
 
     let items: Vec<ListItem> = app
@@ -202,34 +217,32 @@ fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
             let is_old = item.is_old(now);
             let is_sim = app.is_similar_to_cursor(item);
 
-            let cursor_str = if is_cur { "> " } else { "  " };
             let sel_str = if is_sel { "[x] " } else { "[ ] " };
-            let date_str = short_date(&item.slug);
+            let date_str = slash_date(&item.slug);
             let kind_str = match item.kind {
                 NoteKind::Fleeting => "F",
                 NoteKind::Literature => "L",
                 NoteKind::Permanent => "P",
             };
             let old_str = if is_old { " 30+" } else { "" };
-            let sim_str = if is_sim { " ●" } else { "" };
 
-            // 先頭記号・日付・末尾印の幅を差し引いて本文 1 行目の表示幅を決める
-            let prefix_w = cursor_str.width() + sel_str.width() + date_str.width() + 1;
-            let suffix_w = 1 + kind_str.width() + old_str.width() + sim_str.width();
+            // 選択箱・日付・種類・末尾印の幅を差し引いて本文 1 行目の表示幅を決める
+            let prefix_w = sel_str.width() + date_str.width() + 1 + kind_str.width() + 1;
+            let suffix_w = old_str.width();
             let body_w = inner_w.saturating_sub(prefix_w + suffix_w);
 
             let first_line = item.body.lines().next().unwrap_or("");
             let body_disp = truncate(first_line, body_w);
 
+            let body_style = if is_cur {
+                Style::default().fg(theme.cursor).add_modifier(Modifier::BOLD)
+            } else if is_sim {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+
             let mut spans = vec![
-                Span::styled(
-                    cursor_str,
-                    if is_cur {
-                        Style::default().fg(theme.cursor).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                    },
-                ),
                 Span::styled(
                     sel_str,
                     if is_sel {
@@ -240,29 +253,19 @@ fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
                 ),
                 Span::styled(date_str, Style::default().fg(theme.dim)),
                 Span::raw(" "),
-                Span::styled(
-                    body_disp,
-                    if is_cur {
-                        Style::default().fg(theme.cursor).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                    },
-                ),
-                Span::raw(" "),
                 Span::styled(kind_str, Style::default().fg(theme.dim)),
+                Span::raw(" "),
+                Span::styled(body_disp, body_style),
             ];
             if is_old {
                 spans.push(Span::styled(old_str, Style::default().fg(theme.old)));
-            }
-            if is_sim {
-                spans.push(Span::styled(sim_str, Style::default().fg(theme.similar)));
             }
 
             ListItem::new(Line::from(spans))
         })
         .collect();
 
-    let list = List::new(items).block(block);
+    let list = List::new(items);
     let mut state = ListState::default();
     state.select(Some(app.cursor()));
     frame.render_stateful_widget(list, area, &mut state);
@@ -270,10 +273,8 @@ fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_inbox_detail(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.settings().theme;
-    let block = Block::bordered();
 
     let Some(item) = app.current_item() else {
-        frame.render_widget(block, area);
         return;
     };
 
@@ -315,15 +316,14 @@ fn draw_inbox_detail(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    let inner_w = area.width.saturating_sub(2);
-    let inner_h = area.height.saturating_sub(2);
+    let inner_w = area.width;
+    let inner_h = area.height;
     let detail = Paragraph::new(lines).wrap(Wrap { trim: false });
-    // 描画と同じ単語の折り返しで数える。枠はまだ付けないので、内側の幅を渡す
     let total_lines = detail.line_count(inner_w).min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(inner_h);
     app.clamp_detail_scroll(max_scroll);
 
-    let detail = detail.block(block).scroll((app.detail_scroll(), 0));
+    let detail = detail.scroll((app.detail_scroll(), 0));
     frame.render_widget(detail, area);
 }
 
@@ -356,31 +356,33 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
     match prop {
         Proposal::Link { from, to, .. } => {
             if body_area.width < 80 {
-                render_review_note(frame, app, from, " New note ", body_area);
+                render_review_note(frame, app, from, "New note", body_area);
             } else {
-                let cols = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-                    .split(body_area);
-                render_review_note(frame, app, from, " New note ", cols[0]);
-                render_review_note(frame, app, to, " Candidate ", cols[1]);
+                let (left, div, right) = split_two_columns(body_area);
+                render_review_note(frame, app, from, "New note", left);
+                draw_vertical_divider(frame, div);
+                render_review_note(frame, app, to, "Candidate", right);
             }
         }
         Proposal::Hub { hub, note } => {
             if body_area.width < 80 {
-                render_review_note(frame, app, note, " New note ", body_area);
+                render_review_note(frame, app, note, "New note", body_area);
             } else {
-                let cols = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-                    .split(body_area);
-                render_review_note(frame, app, note, " New note ", cols[0]);
-                render_review_hub(frame, app, hub, cols[1]);
+                let (left, div, right) = split_two_columns(body_area);
+                render_review_note(frame, app, note, "New note", left);
+                draw_vertical_divider(frame, div);
+                render_review_hub(frame, app, hub, right);
             }
         }
     }
 }
 
-fn render_review_note(frame: &mut Frame, app: &App, slug: &str, title: &str, area: Rect) {
+fn render_review_note(frame: &mut Frame, app: &App, slug: &str, heading: &str, area: Rect) {
     let theme = &app.settings().theme;
-    let block = Block::bordered().title(title);
-    let mut lines = Vec::new();
+    let mut lines = vec![Line::from(Span::styled(
+        heading.to_string(),
+        Style::default().fg(theme.dim),
+    ))];
     if let Some(note) = app.review_note(slug) {
         if let Some(t) = &note.title {
             lines.push(Line::from(Span::styled(
@@ -392,9 +394,6 @@ fn render_review_note(frame: &mut Frame, app: &App, slug: &str, title: &str, are
         for l in note.body.lines() {
             lines.push(Line::from(l.to_string()));
         }
-        if lines.is_empty() {
-            lines.push(Line::from(""));
-        }
     } else {
         lines.push(Line::from(Span::styled(
             slug.to_string(),
@@ -402,7 +401,6 @@ fn render_review_note(frame: &mut Frame, app: &App, slug: &str, title: &str, are
         )));
     }
     let p = Paragraph::new(lines)
-        .block(block)
         .wrap(Wrap { trim: false })
         .scroll((app.detail_scroll(), 0));
     frame.render_widget(p, area);
@@ -410,8 +408,10 @@ fn render_review_note(frame: &mut Frame, app: &App, slug: &str, title: &str, are
 
 fn render_review_hub(frame: &mut Frame, app: &App, hub_slug: &str, area: Rect) {
     let theme = &app.settings().theme;
-    let block = Block::bordered().title(" Hub ");
-    let mut lines = Vec::new();
+    let mut lines = vec![Line::from(Span::styled(
+        "Hub",
+        Style::default().fg(theme.dim),
+    ))];
     if let Some(title) = app.hub_title(hub_slug) {
         lines.push(Line::from(Span::styled(
             title.to_string(),
@@ -422,7 +422,7 @@ fn render_review_hub(frame: &mut Frame, app: &App, hub_slug: &str, area: Rect) {
         hub_slug.to_string(),
         Style::default().fg(theme.dim),
     )));
-    let p = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
     frame.render_widget(p, area);
 }
 
@@ -495,10 +495,7 @@ fn draw_hub_picker(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_placeholder(frame: &mut Frame, app: &App, area: Rect, label: &str) {
-    let block = Block::bordered();
-    let p = Paragraph::new(label)
-        .style(Style::default().fg(app.settings().theme.dim))
-        .block(block);
+    let p = Paragraph::new(label).style(Style::default().fg(app.settings().theme.dim));
     frame.render_widget(p, area);
 }
 
@@ -652,25 +649,23 @@ fn draw_failed(frame: &mut Frame, app: &App, area: Rect) {
     if area.width < 80 {
         draw_failed_list(frame, app, area);
     } else {
-        let cols = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
-        draw_failed_list(frame, app, cols[0]);
-        draw_failed_detail(frame, app, cols[1]);
+        let (left, div, right) = split_two_columns(area);
+        draw_failed_list(frame, app, left);
+        draw_vertical_divider(frame, div);
+        draw_failed_detail(frame, app, right);
     }
 }
 
 fn draw_failed_list(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.settings().theme;
-    let block = Block::bordered();
 
     if app.failed().is_empty() {
-        let empty = Paragraph::new("No failed jobs")
-            .style(Style::default().fg(theme.dim))
-            .block(block);
+        let empty = Paragraph::new("No failed jobs").style(Style::default().fg(theme.dim));
         frame.render_widget(empty, area);
         return;
     }
 
-    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_w = area.width as usize;
     let items: Vec<ListItem> = app
         .failed()
         .iter()
@@ -708,7 +703,7 @@ fn draw_failed_list(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let list = List::new(items).block(block);
+    let list = List::new(items);
     let mut state = ListState::default();
     state.select(Some(app.failed_cursor()));
     frame.render_stateful_widget(list, area, &mut state);
@@ -732,10 +727,8 @@ fn job_summary(job: &Job) -> String {
 
 fn draw_failed_detail(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.settings().theme;
-    let block = Block::bordered();
 
     let Some(entry) = app.current_failed() else {
-        frame.render_widget(block, area);
         return;
     };
 
@@ -761,7 +754,6 @@ fn draw_failed_detail(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::from(job_summary(&entry.job)));
 
     let detail = Paragraph::new(lines)
-        .block(block)
         .wrap(Wrap { trim: false })
         .scroll((app.failed_scroll(), 0));
     frame.render_widget(detail, area);
@@ -877,12 +869,15 @@ mod tests {
         let mut app = App::new(Box::new(three_store()), settings());
         app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         let screen = render(&app, 100, 20);
-        assert!(screen.contains("inbox 3"), "{screen}");
-        assert!(screen.contains("review 0"), "{screen}");
-        assert!(screen.contains("failed 0"), "{screen}");
+        let first_line = screen.lines().next().unwrap_or_default();
+        assert_eq!(first_line.trim_end(), "inbox 3 · 30+ days 1");
+        assert!(!first_line.contains("review"), "{first_line}");
+        assert!(!first_line.contains("failed"), "{first_line}");
+        assert!(screen.contains("[x] 11/17 F 最初のメモ"), "{screen}");
         assert!(screen.contains("30+"), "{screen}");
-        assert!(screen.contains("[x]"), "{screen}");
-        assert!(screen.contains('>'), "{screen}");
+        assert!(screen.contains("[ ] 11/18 L 2番目のメモ"), "{screen}");
+        assert!(!screen.contains('>'), "{screen}");
+        assert!(!screen.contains('●'), "{screen}");
     }
 
     #[test]
@@ -1006,6 +1001,20 @@ mod tests {
         assert!(screen.contains("ノートA"), "{screen}");
         assert!(screen.contains("ノートB"), "{screen}");
         assert!(screen.contains("similarity 0.82"), "{screen}");
+        assert!(screen.contains("New note"), "{screen}");
+        assert!(screen.contains("Candidate"), "{screen}");
+    }
+
+    #[test]
+    fn hub_proposal_shows_column_headings() {
+        let mut app = App::new(Box::new(review_store()), settings());
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        let screen = render(&app, 100, 20);
+        assert!(screen.contains("最初のHub"), "{screen}");
+        assert!(screen.contains("New note"), "{screen}");
+        assert!(screen.contains("Hub"), "{screen}");
+        assert!(!screen.contains("Candidate"), "{screen}");
     }
 
     #[test]
@@ -1090,7 +1099,7 @@ mod tests {
 
     #[test]
     fn inbox_detail_scrolls_to_the_end_of_word_wrapped_body() {
-        // 幅 80 で右の欄の内側は 38 桁。20 文字の単語 3 つ (幅 62) は、単語の区切りで
+        // 幅 80 で右の欄は 39 桁。20 文字の単語 3 つ (幅 62) は、単語の区切りで
         // 3 行に折り返す (幅だけで数えると 2 行)
         let line = ["a", "b", "c"].map(|c| c.repeat(20)).join(" ");
         let mut store = three_store();
@@ -1172,5 +1181,143 @@ mod tests {
         let done = render(&app, 100, 20);
         assert!(!done.contains("loading..."), "{done}");
         assert!(done.contains("none"), "{done}");
+    }
+
+    #[test]
+    fn two_column_screens_have_only_a_center_divider_without_outer_borders() {
+        use crate::queue::{Entry, Job};
+        use std::time::SystemTime;
+
+        let mut store = review_store();
+        store.failed = vec![Entry {
+            id: "100-1".into(),
+            job: Job::Embed {
+                kind: NoteKind::Fleeting,
+                slug: "20261117000001".into(),
+            },
+            attempts: 1,
+            not_before: SystemTime::UNIX_EPOCH,
+            last_error: Some("err".into()),
+        }];
+        let mut app = App::new(Box::new(store), settings());
+
+        for screen in [
+            render(&app, 80, 10),
+            {
+                app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+                render(&app, 80, 10)
+            },
+            {
+                app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+                render(&app, 80, 10)
+            },
+        ] {
+            for ch in ['┌', '┐', '└', '┘', '─'] {
+                assert!(!screen.contains(ch), "unexpected border char {ch}:\n{screen}");
+            }
+            let body_lines: Vec<&str> = screen.lines().skip(1).collect();
+            assert!(!body_lines.is_empty());
+            for line in body_lines {
+                assert_eq!(line.matches('│').count(), 1, "line: {line}\n{screen}");
+            }
+        }
+    }
+
+    #[test]
+    fn inbox_line_format_places_mm_dd_and_kind_before_body() {
+        let now = Utc::now();
+        let store = FakeStore {
+            inbox: vec![
+                InboxItem {
+                    kind: NoteKind::Fleeting,
+                    slug: "20260105090000".into(),
+                    body: "年明けメモ".into(),
+                    created: now - Duration::days(31),
+                    source_slug: None,
+                    source_id: None,
+                    locator: None,
+                },
+                InboxItem {
+                    kind: NoteKind::Literature,
+                    slug: "20261212100000".into(),
+                    body: "年末の文献".into(),
+                    created: now - Duration::days(1),
+                    source_slug: Some("src".into()),
+                    source_id: None,
+                    locator: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let app = App::new(Box::new(store), settings());
+        let screen = render(&app, 100, 10);
+        assert!(screen.contains("[ ] 01/05 F 年明けメモ"), "{screen}");
+        assert!(screen.contains("年明けメモ 30+"), "{screen}");
+        assert!(screen.contains("[ ] 12/12 L 年末の文献"), "{screen}");
+    }
+
+    #[test]
+    fn inbox_cursor_and_similar_styling() {
+        let mut store = three_store();
+        store.embeddings.insert((NoteKind::Fleeting, "20261117000001".into()), vec![1.0, 0.0]);
+        store.embeddings.insert((NoteKind::Literature, "20261118000001".into()), vec![1.0, 0.0]);
+        store.embeddings.insert((NoteKind::Fleeting, "20261119000001".into()), vec![0.0, 1.0]);
+
+        let app = App::new(Box::new(store), settings());
+        let backend = TestBackend::new(100, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+
+        // 先頭行の y=1..3 が各アイテム。x=0 は '[' で '>' はない
+        assert_eq!(buf[(0, 1)].symbol(), "[");
+        // "[ ] 11/17 F " は 12 桁なので x=12 が本文の先頭文字
+        assert_eq!(buf[(12, 1)].fg, settings().theme.cursor);
+        assert!(buf[(12, 1)].modifier.contains(Modifier::BOLD));
+
+        // 2 行目 (y=2) はカーソルに似ているため色なし・太字
+        assert_eq!(buf[(12, 2)].fg, ratatui::style::Color::Reset);
+        assert!(buf[(12, 2)].modifier.contains(Modifier::BOLD));
+
+        // 3 行目 (y=3) は似ていないため色なし・太字なし
+        assert_eq!(buf[(12, 3)].fg, ratatui::style::Color::Reset);
+        assert!(!buf[(12, 3)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn header_omits_zero_counts_and_uses_plain_style() {
+        use crate::queue::{Entry, Job};
+        use std::time::SystemTime;
+
+        let mut store = review_store();
+        store.failed = vec![Entry {
+            id: "100-1".into(),
+            job: Job::Embed {
+                kind: NoteKind::Fleeting,
+                slug: "20261117000001".into(),
+            },
+            attempts: 1,
+            not_before: SystemTime::UNIX_EPOCH,
+            last_error: None,
+        }];
+        let mut app = App::new(Box::new(store), settings());
+
+        let backend = TestBackend::new(100, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let header_line: String = (0..100)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert_eq!(
+            header_line.trim_end(),
+            "inbox 3 · 30+ days 1 · review 2 · failed 1"
+        );
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, ratatui::style::Color::Reset);
+        assert!(!terminal.backend().buffer()[(0, 0)].modifier.contains(Modifier::BOLD));
+
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, ratatui::style::Color::Reset);
+        assert!(!terminal.backend().buffer()[(0, 0)].modifier.contains(Modifier::BOLD));
     }
 }

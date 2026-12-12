@@ -127,7 +127,7 @@ inbox 12 件 (30日超 3)     review 4 件     失敗 0 件
 ```
 
 - 左に一覧、右に選んでいるノートの全文 (折り返して表示)
-- 似ているノート: カーソルのあるノートに似ている inbox のノートを、一覧の中で色と印 (`●`) で示す。カーソルを動かすたびに変わる。右の欄の下に、似ている Permanent を上位 3 件まで出す (すでに書いた考えに気づくため。選べない)。どちらもベクトル検索だけで、近さが `inbox_similarity` 以上のもの
+- 似ているノート: カーソルのあるノートに似ている inbox のノートを、一覧の中で本文を太字にして示す。カーソルを動かすたびに変わる。右の欄の下に、似ている Permanent を上位 3 件まで出す (すでに書いた考えに気づくため。選べない)。どちらもベクトル検索だけで、近さが `inbox_similarity` 以上のもの
 - 似ているものをまとめて選ぶキーは設けない。何をまとめて昇格するかは、利用者が中身を読んで選ぶ
 - 似ているもの同士のグループを常に色分けする表示は、使ってみて欲しくなったら足す
 - 30 日を超えたものに印を付ける。選んで削除できる (確認を 1 回はさむ)
@@ -357,13 +357,13 @@ model  = "qwen3-embedding:0.6b"     # cluster.yaml の providers.embedding の m
 [link]
 candidates       = 5      # 1 回の昇格で提案するリンクの最大数
 min_similarity   = 0.0    # これ未満の近さの候補は出さない。仮の値。Permanent がたまってから決める
-inbox_similarity = 0.0    # inbox で「似ている」と示す近さ。仮の値
+inbox_similarity = 0.6    # inbox で「似ている」と示す近さ。関係のないメモどうしは 0.3〜0.4 だったため。似たメモの点を見て調整する
 
 [ui]
 locator = false           # true で TUI の入力欄に位置の欄を出す
 
 [theme]                    # 色の割り当て。ANSI の 16 色 (black..white、bright_*、default) の名前で書く
-similar = "cyan"           # cursor, selected, similar, old, dim, header, error, adopted, rejected
+cursor  = "cyan"           # cursor, selected, old, dim, header, error, adopted, rejected
 old     = "bright_black"
 
 [keys.common]              # 節は common, inbox, review, failed。動作は Action の snake_case

@@ -6,7 +6,6 @@ use ratatui::style::Color;
 pub struct Theme {
     pub cursor: Color,
     pub selected: Color,
-    pub similar: Color,
     pub old: Color,
     pub dim: Color,
     pub header: Color,
@@ -20,7 +19,6 @@ impl Default for Theme {
         Self {
             cursor: Color::Cyan,
             selected: Color::Yellow,
-            similar: Color::Magenta,
             old: Color::Red,
             dim: Color::DarkGray,
             header: Color::Blue,
@@ -45,7 +43,6 @@ impl Theme {
             let target = match item.as_str() {
                 "cursor" => &mut theme.cursor,
                 "selected" => &mut theme.selected,
-                "similar" => &mut theme.similar,
                 "old" => &mut theme.old,
                 "dim" => &mut theme.dim,
                 "header" => &mut theme.header,
@@ -95,15 +92,15 @@ mod tests {
 
     #[test]
     fn theme_overrides_one_color() {
-        let t = Theme::from_config(&toml_val("similar = \"red\"")).unwrap();
-        assert_eq!(t.similar, Color::Red);
+        let t = Theme::from_config(&toml_val("cursor = \"red\"")).unwrap();
+        assert_eq!(t.cursor, Color::Red);
         assert_eq!(t.old, Theme::default().old);
     }
 
     #[test]
     fn theme_rejects_unknown_color_and_item() {
-        let err = Theme::from_config(&toml_val("similar = \"pink\"")).unwrap_err();
-        assert!(err.to_string().contains("similar"), "err: {err}");
+        let err = Theme::from_config(&toml_val("cursor = \"pink\"")).unwrap_err();
+        assert!(err.to_string().contains("cursor"), "err: {err}");
 
         let err = Theme::from_config(&toml_val("nosuch = \"red\"")).unwrap_err();
         assert!(err.to_string().contains("nosuch"), "err: {err}");
@@ -114,7 +111,7 @@ mod tests {
         let err = Theme::from_config(&toml::Value::String("red".to_string())).unwrap_err();
         assert!(err.to_string().contains("[theme]"), "err: {err}");
 
-        let err = Theme::from_config(&toml_val("similar = 42")).unwrap_err();
-        assert!(err.to_string().contains("similar"), "err: {err}");
+        let err = Theme::from_config(&toml_val("cursor = 42")).unwrap_err();
+        assert!(err.to_string().contains("cursor"), "err: {err}");
     }
 }
