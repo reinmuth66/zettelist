@@ -2,7 +2,8 @@ use crate::error::Error;
 use crate::notes::{self, InboxItem, Near, NewNote, Note, NoteKind, SourceSummary};
 use crate::omnigraph::Omnigraph;
 use crate::ops::{self, Done, WriteOutcome};
-use crate::queue::Entry;
+use crate::paths::Paths;
+use crate::queue::{Entry, Queue};
 use crate::review::{self, Decision, HubSummary, Proposal, Rehubbed, ReviewState, Summary};
 use crate::Ctx;
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +23,11 @@ pub enum BgResult {
         slug: String,
         result: Result<Note, Error>,
     },
+    /// 書き込みの結果。入力の誤りで戻すとき用に、書いたメモも返す。
+    Write {
+        note: NewNote,
+        result: Result<Done<WriteOutcome>, Error>,
+    },
 }
 
 /// TUI と裏のデータ (Omnigraph、waiting queue、review.json) の境界。
@@ -38,7 +44,8 @@ pub trait Store {
     );
     fn clear_pending_similar(&mut self);
     fn sources(&mut self) -> Result<Vec<SourceSummary>, Error>;
-    fn write(&mut self, note: NewNote) -> Result<Done<WriteOutcome>, Error>;
+    /// メモの書き込みを裏で行う。結果は `poll_background` の `BgResult::Write` で返る。
+    fn request_write(&mut self, note: NewNote);
     fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error>;
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error>;
     fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error>;
@@ -67,10 +74,12 @@ enum BgRequest {
         generation: u64,
         slug: String,
     },
+    Write(NewNote),
 }
 
 #[derive(Default)]
 struct WorkQueue {
+    writes: VecDeque<NewNote>,
     urgent_similar: Option<(u64, NoteKind, String, Option<Vec<f32>>)>,
     urgent_notes: VecDeque<(u64, String)>,
     prefetch: VecDeque<BgRequest>,
@@ -79,6 +88,9 @@ struct WorkQueue {
 
 impl WorkQueue {
     fn pop(&mut self) -> Option<BgRequest> {
+        if let Some(note) = self.writes.pop_front() {
+            return Some(BgRequest::Write(note));
+        }
         if let Some((generation, kind, slug, embedding)) = self.urgent_similar.take() {
             return Some(BgRequest::SimilarPermanent {
                 generation,
@@ -101,7 +113,7 @@ struct BgWorker {
 }
 
 impl BgWorker {
-    fn spawn(og: Omnigraph, min_similarity: f32) -> Self {
+    fn spawn(og: Omnigraph, paths: Paths, min_similarity: f32) -> Self {
         let queue = Arc::new((Mutex::new(WorkQueue::default()), Condvar::new()));
         let worker_queue = Arc::clone(&queue);
         let (tx, rx) = mpsc::channel();
@@ -146,6 +158,11 @@ impl BgWorker {
                         slug,
                         result,
                     }
+                }
+                BgRequest::Write(note) => {
+                    let result = Queue::open(&paths.state)
+                        .and_then(|queue| ops::write_with(&og, &queue, &paths, note.clone()));
+                    BgResult::Write { note, result }
                 }
             };
             if tx.send(res).is_err() {
@@ -205,6 +222,14 @@ impl BgWorker {
         cvar.notify_one();
     }
 
+    fn request_write(&self, note: NewNote) {
+        let (lock, cvar) = &*self.queue;
+        // メモを落とさないよう、ロックが毒されていても積む
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.writes.push_back(note);
+        cvar.notify_one();
+    }
+
     fn request_review_note(&self, generation: u64, slug: String, urgent: bool) {
         let (lock, cvar) = &*self.queue;
         let Ok(mut q) = lock.lock() else {
@@ -249,13 +274,14 @@ impl Drop for BgWorker {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
+            // 読み出しは捨てる。書き込みは worker が済ませてから終わる (メモを失わないため)
             q.urgent_similar = None;
             q.urgent_notes.clear();
             q.prefetch.clear();
             q.closed = true;
             cvar.notify_all();
         }
-        // 途中の 1 件が終わるのを待つ。og.query の一時ファイルを残さないため。
+        // 途中の 1 件と残りの書き込みが終わるのを待つ。og.query の一時ファイルも残さない。
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -270,7 +296,7 @@ pub struct CtxStore {
 
 impl CtxStore {
     pub fn new(ctx: Ctx) -> Self {
-        let bg = BgWorker::spawn(ctx.og.clone(), ctx.config.link.inbox_similarity);
+        let bg = BgWorker::spawn(ctx.og.clone(), ctx.paths.clone(), ctx.config.link.inbox_similarity);
         Self { ctx, bg }
     }
 }
@@ -304,8 +330,8 @@ impl Store for CtxStore {
         notes::sources(&self.ctx.og)
     }
 
-    fn write(&mut self, note: NewNote) -> Result<Done<WriteOutcome>, Error> {
-        ops::write(&self.ctx, note)
+    fn request_write(&mut self, note: NewNote) {
+        self.bg.request_write(note);
     }
 
     fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> {
@@ -486,18 +512,20 @@ impl Store for FakeStore {
         Ok(self.sources.clone())
     }
 
-    fn write(&mut self, note: NewNote) -> Result<Done<WriteOutcome>, Error> {
-        self.check_err("write")?;
-        self.written.push(note.clone());
-        if let Some(res) = self.write_result.take() {
-            return res;
-        }
-        let slug = notes::note_slug(note.created.naive_local());
-        Ok(Done {
-            value: WriteOutcome::Saved(slug),
-            queue_warning: None,
-            worker_warning: None,
-        })
+    fn request_write(&mut self, note: NewNote) {
+        let result = self.check_err("write").and_then(|()| {
+            self.written.push(note.clone());
+            if let Some(res) = self.write_result.take() {
+                return res;
+            }
+            let slug = notes::note_slug(note.created.naive_local());
+            Ok(Done {
+                value: WriteOutcome::Saved(slug),
+                queue_warning: None,
+                worker_warning: None,
+            })
+        });
+        self.push_bg(BgResult::Write { note, result });
     }
 
     fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> {
@@ -635,7 +663,7 @@ impl Store for std::rc::Rc<std::cell::RefCell<FakeStore>> {
     }
     fn clear_pending_similar(&mut self) { self.borrow_mut().clear_pending_similar() }
     fn sources(&mut self) -> Result<Vec<SourceSummary>, Error> { self.borrow_mut().sources() }
-    fn write(&mut self, note: NewNote) -> Result<Done<WriteOutcome>, Error> { self.borrow_mut().write(note) }
+    fn request_write(&mut self, note: NewNote) { self.borrow_mut().request_write(note) }
     fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> { self.borrow_mut().promote(from, title, body) }
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error> { self.borrow_mut().delete(notes) }
     fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error> { self.borrow_mut().proposals() }

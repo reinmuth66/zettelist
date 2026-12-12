@@ -3,7 +3,8 @@
 use crate::error::Error;
 use crate::notes::{get_embedding, inbox, nearest, show_note, write_note, Near, NewNote, NoteKind};
 use crate::omnigraph::Omnigraph;
-use crate::queue::Job;
+use crate::paths::Paths;
+use crate::queue::{Job, Queue};
 use crate::review::{apply, Summary};
 use crate::worker::spawn_worker;
 use crate::Ctx;
@@ -35,28 +36,36 @@ pub struct Similar {
 
 /// worker の起動に失敗しても、保存は済んでいるので警告だけにする
 pub fn start_worker(ctx: &Ctx) -> Option<String> {
-    spawn_worker(&ctx.paths).err().map(|e| format!("cannot start the worker: {e}"))
+    start_worker_at(&ctx.paths)
+}
+
+fn start_worker_at(paths: &Paths) -> Option<String> {
+    spawn_worker(paths).err().map(|e| format!("cannot start the worker: {e}"))
 }
 
 /// メモを書き込む。書けなければ待ち行列に保存する。
 pub fn write(ctx: &Ctx, note: NewNote) -> Result<Done<WriteOutcome>, Error> {
-    match write_note(&ctx.og, &note) {
+    write_with(&ctx.og, &ctx.queue, &ctx.paths, note)
+}
+
+/// `write` と同じ。`Ctx` を持たない TUI の裏のスレッドから呼ぶ。
+pub fn write_with(og: &Omnigraph, queue: &Queue, paths: &Paths, note: NewNote) -> Result<Done<WriteOutcome>, Error> {
+    match write_note(og, &note) {
         Ok(written) => {
             // 保存は済んでいるので、後処理の失敗では失敗にしない
-            let queue_warning = ctx
-                .queue
+            let queue_warning = queue
                 .push(Job::Embed { kind: written.kind, slug: written.slug.clone() })
                 .err()
                 .map(|e| format!("failed to queue the embedding: {e}"));
-            let worker_warning = start_worker(ctx);
+            let worker_warning = start_worker_at(paths);
             Ok(Done { value: WriteOutcome::Saved(written.slug), queue_warning, worker_warning })
         }
         // 入力の誤りは直してもらう。積んでも通らない
         Err(e @ Error::Invalid(_)) => Err(e),
         // それ以外は、サーバー側の拒否でもメモを失わないよう、待ち行列に残す
         Err(e) => {
-            ctx.queue.push(Job::WriteNote(note))?;
-            let worker_warning = start_worker(ctx);
+            queue.push(Job::WriteNote(note))?;
+            let worker_warning = start_worker_at(paths);
             Ok(Done { value: WriteOutcome::Queued(e), queue_warning: None, worker_warning })
         }
     }

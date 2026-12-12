@@ -46,6 +46,9 @@ pub fn run(ctx: Ctx) -> Result<(), Error> {
 
     'main: loop {
         app.poll_background();
+        if app.should_quit() {
+            break;
+        }
         terminal
             .draw(|f| view::draw(f, &app))
             .map_err(|e| Error::Permanent(format!("could not draw the screen: {e}")))?;

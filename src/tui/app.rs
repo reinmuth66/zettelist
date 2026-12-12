@@ -1,6 +1,6 @@
 use crate::error::Error;
 use crate::notes::{InboxItem, Near, NewNote, Note, NoteKind, SourceSummary};
-use crate::ops::WriteOutcome;
+use crate::ops::{Done, WriteOutcome};
 use crate::queue::Entry;
 use crate::review::{Decision, HubSummary, Proposal, Rehubbed};
 use crate::source_ref::{kind_hint, source_url};
@@ -12,7 +12,7 @@ use crate::tui::theme::Theme;
 use chrono::{DateTime, Local, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageKind {
@@ -154,6 +154,11 @@ pub struct App {
     review_notes: HashMap<String, Note>,
     review_notes_pending: HashSet<String>,
     review_generation: u64,
+    saving: usize,
+    /// 保存に失敗して、まだ欄に戻せていないメモと、そのエラー
+    failed_writes: VecDeque<(NewNote, String)>,
+    /// 保存が終わったら終える
+    quit_pending: bool,
     hubs: Vec<HubSummary>,
     review_undo: Vec<ReviewEdit>,
     review_redo: Vec<ReviewEdit>,
@@ -195,6 +200,9 @@ impl App {
             review_notes: HashMap::new(),
             review_notes_pending: HashSet::new(),
             review_generation: 0,
+            saving: 0,
+            failed_writes: VecDeque::new(),
+            quit_pending: false,
             hubs: Vec::new(),
             review_undo: Vec::new(),
             review_redo: Vec::new(),
@@ -328,7 +336,47 @@ impl App {
     }
 
     pub fn has_pending_loads(&self) -> bool {
-        !self.similar_pending.is_empty() || !self.review_notes_pending.is_empty()
+        !self.similar_pending.is_empty() || !self.review_notes_pending.is_empty() || self.saving > 0
+    }
+
+    /// 裏で書き込み中のメモがあるか。
+    pub fn is_saving(&self) -> bool {
+        self.saving > 0
+    }
+
+    /// 保存が終わったら終える予約が入っているか。
+    pub fn is_quit_pending(&self) -> bool {
+        self.quit_pending
+    }
+
+    /// 終える予約があり、保存が全部終わって、戻すメモも無いとき true。
+    pub fn should_quit(&self) -> bool {
+        self.quit_pending && self.saving == 0 && self.failed_writes.is_empty()
+    }
+
+    /// inbox から開く欄や確認が、どれも開いていないか。
+    fn can_restore_form(&self) -> bool {
+        self.screen == Screen::Inbox
+            && self.write_form.is_none()
+            && self.promote.is_none()
+            && self.confirm_delete.is_none()
+            && !self.show_help
+            && self.hub_picker.is_none()
+            && self.review_reason.is_none()
+            && !self.confirm_merge
+            && self.confirm_discard.is_none()
+    }
+
+    /// 保存に失敗したメモを、戻せる状態になったら 1 件ずつ欄に戻す。
+    fn restore_failed_write(&mut self) {
+        if self.failed_writes.is_empty() || !self.can_restore_form() {
+            return;
+        }
+        let Some((note, err)) = self.failed_writes.pop_front() else {
+            return;
+        };
+        self.open_write_form_with(&note.body, note.source.as_deref().unwrap_or(""), note.locator.as_deref().unwrap_or(""));
+        self.set_error(err);
     }
 
     pub fn is_similar_permanent_loading(&self) -> bool {
@@ -340,6 +388,12 @@ impl App {
     }
 
     pub fn poll_background(&mut self) -> bool {
+        let changed = self.poll_background_inner();
+        self.restore_failed_write();
+        changed
+    }
+
+    fn poll_background_inner(&mut self) -> bool {
         let mut changed = false;
         for ev in self.store.poll_background() {
             match ev {
@@ -365,6 +419,10 @@ impl App {
                             }
                         }
                     }
+                    changed = true;
+                }
+                BgResult::Write { note, result } => {
+                    self.finish_write(note, result);
                     changed = true;
                 }
                 BgResult::ReviewNote {
@@ -402,7 +460,15 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return None;
         }
+        let effect = self.on_key_inner(key);
+        self.restore_failed_write();
+        effect
+    }
+
+    fn on_key_inner(&mut self, key: KeyEvent) -> Option<Effect> {
         self.message = None;
+        // 終了の予約は、q を押し直さない限り、ほかのキーで取り消す
+        self.quit_pending = false;
 
         if self.show_help {
             self.show_help = false;
@@ -523,7 +589,11 @@ impl App {
                 self.show_help = !self.show_help;
             }
             Action::Quit => {
-                return Some(Effect::Quit);
+                if self.saving > 0 {
+                    self.quit_pending = true;
+                } else {
+                    return Some(Effect::Quit);
+                }
             }
             Action::Toggle => {
                 if let Some(item) = self.inbox.get(self.cursor) {
@@ -1397,6 +1467,10 @@ impl App {
     }
 
     fn open_write_form(&mut self) {
+        self.open_write_form_with("", "", "");
+    }
+
+    fn open_write_form_with(&mut self, body: &str, source: &str, locator: &str) {
         let sources = match self.store.sources() {
             Ok(list) => list,
             Err(e) => {
@@ -1406,9 +1480,9 @@ impl App {
         };
         self.pending_key = None;
         self.write_form = Some(WriteForm {
-            body: LineInput::new(""),
-            source: LineInput::new(""),
-            locator: LineInput::new(""),
+            body: LineInput::new(body),
+            source: LineInput::new(source),
+            locator: LineInput::new(locator),
             focus: WriteField::Body,
             sources,
         });
@@ -1507,9 +1581,16 @@ impl App {
             created: Local::now(),
         };
 
-        match self.store.write(note) {
+        self.write_form = None;
+        self.saving += 1;
+        self.store.request_write(note);
+        self.poll_background();
+    }
+
+    fn finish_write(&mut self, note: NewNote, result: Result<Done<WriteOutcome>, Error>) {
+        self.saving = self.saving.saturating_sub(1);
+        match result {
             Ok(done) => {
-                self.write_form = None;
                 let (mut msg, mut is_err) = match done.value {
                     WriteOutcome::Saved(slug) => (format!("Saved {slug}"), false),
                     WriteOutcome::Queued(e) => {
@@ -1526,15 +1607,26 @@ impl App {
                     msg.push_str(" / ");
                     msg.push_str(&w);
                 }
-                if is_err {
+                // 既にエラーが出ていれば消さずに、後ろに足す
+                let prior_err = match (self.message_kind(), self.message()) {
+                    (Some(MessageKind::Error), Some(m)) => Some(m.to_string()),
+                    _ => None,
+                };
+                if let Some(prior) = prior_err {
+                    self.set_error(format!("{prior} | {msg}"));
+                } else if is_err {
                     self.set_error(msg);
                 } else {
                     self.set_info(msg);
                 }
-                self.reload_inbox();
+                if self.screen == Screen::Inbox {
+                    self.reload_inbox();
+                }
             }
             Err(e) => {
-                self.set_error(e.to_string());
+                // 書いた中身を取っておき、戻せる状態になったら欄に戻す。終了の予約は取り消す
+                self.quit_pending = false;
+                self.failed_writes.push_back((note, e.to_string()));
             }
         }
     }
@@ -1948,6 +2040,159 @@ mod tests {
 
         assert!(app.message().is_some_and(|m| m.contains("queued the note")));
         assert!(app.write_form().is_none());
+    }
+
+    #[test]
+    fn write_closes_form_at_once_and_saves_in_background() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = three_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        app.on_key(key('i'));
+        type_text(&mut app, "裏で保存する");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(app.write_form().is_none());
+        assert!(app.is_saving());
+        assert!(app.has_pending_loads());
+
+        // 保存中に別のキーを押しても、保存中の表示は消えない
+        app.on_key(key('j'));
+        assert!(app.is_saving());
+
+        store.borrow_mut().flush_background();
+        app.poll_background();
+        assert!(!app.is_saving());
+        assert!(app.message().is_some_and(|m| m.contains("Saved")));
+        assert_eq!(store.borrow().written.len(), 1);
+    }
+
+    #[test]
+    fn invalid_write_reopens_form_with_the_text() {
+        let mut store = three_store();
+        store.write_result = Some(Err(Error::Invalid("source 'ここなの' is not registered".into())));
+        let mut app = App::new(Box::new(store), settings());
+        app.on_key(key('i'));
+        type_text(&mut app, "人と交流する時間");
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        type_text(&mut app, "ここなの");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(!app.is_saving());
+        let form = app.write_form().expect("form is reopened");
+        assert_eq!(form.body.text(), "人と交流する時間");
+        assert_eq!(form.source.text(), "ここなの");
+        assert!(app.message().is_some_and(|m| m.contains("not registered")));
+    }
+
+    type Shared = std::rc::Rc<std::cell::RefCell<FakeStore>>;
+
+    /// 保存の結果を flush するまで返さない store と App。書く欄に "body" を打って Enter まで済ませる。
+    fn saving_app(result: Option<Result<Done<WriteOutcome>, Error>>, body: &str) -> (App, Shared) {
+        let mut raw = three_store();
+        raw.defer_background = true;
+        raw.write_result = result;
+        let store: Shared = std::rc::Rc::new(std::cell::RefCell::new(raw));
+        let mut app = App::new(Box::new(std::rc::Rc::clone(&store)), settings());
+        app.on_key(key('i'));
+        type_text(&mut app, body);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        (app, store)
+    }
+
+    fn finish_bg(app: &mut App, store: &Shared) {
+        store.borrow_mut().flush_background();
+        app.poll_background();
+    }
+
+    #[test]
+    fn any_failed_write_restores_the_text() {
+        let (mut app, store) = saving_app(Some(Err(Error::Permanent("queue is not writable".into()))), "消さない");
+        assert!(app.write_form().is_none());
+        finish_bg(&mut app, &store);
+        let form = app.write_form().expect("form is reopened");
+        assert_eq!(form.body.text(), "消さない");
+        assert!(app.message().is_some_and(|m| m.contains("queue is not writable")));
+        assert_eq!(app.message_kind(), Some(MessageKind::Error));
+    }
+
+    #[test]
+    fn queued_write_does_not_restore_the_text() {
+        let done = Done {
+            value: WriteOutcome::Queued(Error::Transient("down".into())),
+            queue_warning: None,
+            worker_warning: None,
+        };
+        let (mut app, store) = saving_app(Some(Ok(done)), "待ち行列");
+        finish_bg(&mut app, &store);
+        assert!(app.write_form().is_none());
+    }
+
+    #[test]
+    fn failed_note_is_kept_while_another_form_is_open() {
+        let (mut app, store) = saving_app(Some(Err(Error::Invalid("bad source".into()))), "先のメモ");
+        app.on_key(key('i'));
+        type_text(&mut app, "次のメモ");
+        finish_bg(&mut app, &store);
+        assert_eq!(app.write_form().unwrap().body.text(), "次のメモ");
+
+        // 次のメモを保存して欄が閉じると、取っておいたメモが戻る
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.write_form().expect("restored").body.text(), "先のメモ");
+        assert!(app.message().is_some_and(|m| m.contains("bad source")));
+    }
+
+    #[test]
+    fn failed_note_waits_for_the_delete_confirmation() {
+        let (mut app, store) = saving_app(Some(Err(Error::Invalid("bad source".into()))), "確認の後");
+        app.on_key(key('d'));
+        assert!(app.confirm_delete_count().is_some());
+        finish_bg(&mut app, &store);
+        assert!(app.write_form().is_none());
+        assert!(app.confirm_delete_count().is_some());
+
+        app.on_key(key('n'));
+        assert!(app.confirm_delete_count().is_none());
+        // 確認への答えは本文に入らない
+        assert_eq!(app.write_form().expect("restored").body.text(), "確認の後");
+    }
+
+    #[test]
+    fn quit_while_saving_waits_for_the_save() {
+        let (mut app, store) = saving_app(None, "x");
+        assert_eq!(app.on_key(key('q')), None);
+        assert!(app.is_quit_pending());
+        assert!(!app.should_quit());
+        finish_bg(&mut app, &store);
+        assert!(app.should_quit());
+    }
+
+    #[test]
+    fn quit_while_saving_is_cancelled_by_a_failed_save() {
+        let (mut app, store) = saving_app(Some(Err(Error::Invalid("bad source".into()))), "残す");
+        app.on_key(key('q'));
+        finish_bg(&mut app, &store);
+        assert!(!app.should_quit());
+        assert!(!app.is_quit_pending());
+        assert_eq!(app.write_form().expect("restored").body.text(), "残す");
+        assert!(app.message().is_some_and(|m| m.contains("bad source")));
+    }
+
+    #[test]
+    fn saved_does_not_hide_an_earlier_error() {
+        let (mut app, store) = saving_app(None, "x");
+        store.borrow_mut().fail_with = Some(Error::Permanent("delete boom".into()));
+        app.on_key(key('d'));
+        app.on_key(key('y'));
+        assert!(app.is_saving());
+        assert!(app.message().is_some_and(|m| m.contains("delete boom")));
+        finish_bg(&mut app, &store);
+        let msg = app.message().unwrap();
+        assert!(msg.contains("delete boom") && msg.contains("Saved"), "{msg}");
+        assert_eq!(app.message_kind(), Some(MessageKind::Error));
     }
 
     #[test]

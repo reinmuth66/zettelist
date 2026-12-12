@@ -24,7 +24,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let has_reason = app.review_reason().is_some();
     let has_confirm_merge = app.confirm_merge_counts().is_some();
     let has_confirm_discard = app.confirm_discard();
-    let has_msg = app.message().is_some();
+    let has_msg = app.message().is_some() || app.is_saving();
     let mut constraints = vec![Constraint::Length(1), Constraint::Min(0)];
     if has_write {
         constraints.push(Constraint::Length(4));
@@ -93,7 +93,22 @@ pub fn draw(frame: &mut Frame, app: &App) {
         frame.render_widget(p, chunks[idx]);
         idx += 1;
     }
-    if has_msg {
+    if app.is_saving() {
+        let theme = &app.settings().theme;
+        let mut text = String::from("Saving...");
+        if app.is_quit_pending() {
+            text.push_str(" (quitting after the save)");
+        }
+        let mut spans = vec![Span::styled(text, Style::default().fg(theme.dim))];
+        if let Some(msg) = app.message() {
+            let style = match app.message_kind() {
+                Some(MessageKind::Error) => Style::default().fg(theme.error),
+                _ => Style::default(),
+            };
+            spans.push(Span::styled(format!(" | {msg}"), style));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), chunks[idx]);
+    } else if has_msg {
         if let Some(msg) = app.message() {
             let style = match app.message_kind() {
                 Some(MessageKind::Error) => Style::default().fg(app.settings().theme.error),
@@ -1086,6 +1101,56 @@ mod tests {
         }
         let out = render(&app, 80, 20);
         assert!(out.contains("none"), "{out}");
+    }
+
+    #[test]
+    fn bottom_line_shows_saving_while_a_write_is_pending() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = three_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        app.on_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let out = render(&app, 100, 20);
+        let last = out.lines().last().unwrap_or_default();
+        assert!(last.contains("Saving..."), "{out}");
+
+        store.borrow_mut().flush_background();
+        app.poll_background();
+        let out = render(&app, 100, 20);
+        assert!(!out.contains("Saving..."), "{out}");
+        assert!(out.lines().last().unwrap_or_default().contains("Saved"), "{out}");
+    }
+
+    #[test]
+    fn bottom_line_keeps_errors_and_quit_notice_while_saving() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = three_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        let k = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        app.on_key(k('i'));
+        app.on_key(k('x'));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        store.borrow_mut().fail_with = Some(crate::error::Error::Permanent("delete boom".into()));
+        app.on_key(k('d'));
+        app.on_key(k('y'));
+
+        let out = render(&app, 100, 20);
+        let last = out.lines().last().unwrap_or_default();
+        assert!(last.contains("Saving...") && last.contains("delete boom"), "{out}");
+
+        app.on_key(k('q'));
+        let out = render(&app, 100, 20);
+        assert!(out.lines().last().unwrap_or_default().contains("quitting after the save"), "{out}");
     }
 
     #[test]
