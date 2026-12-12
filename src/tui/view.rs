@@ -25,7 +25,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let has_confirm_merge = app.confirm_merge_counts().is_some();
     let has_confirm_discard = app.confirm_discard();
     let has_msg = app.message().is_some() || app.is_saving();
-    let mut constraints = vec![Constraint::Length(1), Constraint::Min(0)];
+    let mut constraints = vec![
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ];
     if has_write {
         constraints.push(Constraint::Length(4));
     }
@@ -50,9 +54,12 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     let chunks = Layout::vertical(constraints).split(area);
     let header_area = chunks[0];
-    let main_area = chunks[1];
+    let divider_area = chunks[1];
+    let main_area = chunks[2];
 
     draw_header(frame, app, header_area);
+    let split_x = has_two_columns(app, main_area).then(|| split_two_columns(divider_area).1.x);
+    draw_horizontal_divider(frame, divider_area, split_x);
 
     match app.screen() {
         Screen::Inbox => draw_inbox(frame, app, main_area),
@@ -60,7 +67,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Screen::Failed => draw_failed(frame, app, main_area),
     }
 
-    let mut idx = 2;
+    let mut idx = 3;
     if has_write {
         draw_write_form(frame, app, chunks[idx]);
         idx += 1;
@@ -128,6 +135,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let style = Style::default().fg(app.settings().theme.header);
     if app.screen() == Screen::Review {
         let (links, hubs) = app.review_counts();
         let left = format!(
@@ -150,7 +158,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             left
         };
-        frame.render_widget(Paragraph::new(text), area);
+        frame.render_widget(Paragraph::new(text).style(style), area);
         return;
     }
     let now = Utc::now();
@@ -167,7 +175,17 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     if failed > 0 {
         parts.push(format!("failed {failed}"));
     }
-    frame.render_widget(Paragraph::new(parts.join(" · ")), area);
+    frame.render_widget(Paragraph::new(parts.join(" · ")).style(style), area);
+}
+
+fn has_two_columns(app: &App, area: Rect) -> bool {
+    if area.width < 80 {
+        return false;
+    }
+    match app.screen() {
+        Screen::Inbox | Screen::Failed => true,
+        Screen::Review => app.current_proposal().is_some(),
+    }
 }
 
 fn split_two_columns(area: Rect) -> (Rect, Rect, Rect) {
@@ -178,6 +196,21 @@ fn split_two_columns(area: Rect) -> (Rect, Rect, Rect) {
     ])
     .split(area);
     (cols[0], cols[1], cols[2])
+}
+
+fn draw_horizontal_divider(frame: &mut Frame, area: Rect, split_x: Option<u16>) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let w = area.width as usize;
+    let rel_split = split_x
+        .and_then(|x| x.checked_sub(area.x))
+        .map(|x| x as usize)
+        .filter(|&x| x < w);
+    let line: String = (0..w)
+        .map(|i| if Some(i) == rel_split { '┬' } else { '─' })
+        .collect();
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn draw_vertical_divider(frame: &mut Frame, area: Rect) {
@@ -1212,10 +1245,10 @@ mod tests {
                 render(&app, 80, 10)
             },
         ] {
-            for ch in ['┌', '┐', '└', '┘', '─'] {
+            for ch in ['┌', '┐', '└', '┘'] {
                 assert!(!screen.contains(ch), "unexpected border char {ch}:\n{screen}");
             }
-            let body_lines: Vec<&str> = screen.lines().skip(1).collect();
+            let body_lines: Vec<&str> = screen.lines().skip(2).collect();
             assert!(!body_lines.is_empty());
             for line in body_lines {
                 assert_eq!(line.matches('│').count(), 1, "line: {line}\n{screen}");
@@ -1269,19 +1302,19 @@ mod tests {
         terminal.draw(|f| draw(f, &app)).unwrap();
         let buf = terminal.backend().buffer();
 
-        // 先頭行の y=1..3 が各アイテム。x=0 は '[' で '>' はない
-        assert_eq!(buf[(0, 1)].symbol(), "[");
+        // 先頭行の y=0 は帯、y=1 は横線、y=2..4 が各アイテム。x=0 は '[' で '>' はない
+        assert_eq!(buf[(0, 2)].symbol(), "[");
         // "[ ] 11/17 F " は 12 桁なので x=12 が本文の先頭文字
-        assert_eq!(buf[(12, 1)].fg, settings().theme.cursor);
-        assert!(buf[(12, 1)].modifier.contains(Modifier::BOLD));
-
-        // 2 行目 (y=2) はカーソルに似ているため色なし・太字
-        assert_eq!(buf[(12, 2)].fg, ratatui::style::Color::Reset);
+        assert_eq!(buf[(12, 2)].fg, settings().theme.cursor);
         assert!(buf[(12, 2)].modifier.contains(Modifier::BOLD));
 
-        // 3 行目 (y=3) は似ていないため色なし・太字なし
+        // 2 行目 (y=3) はカーソルに似ているため色なし・太字
         assert_eq!(buf[(12, 3)].fg, ratatui::style::Color::Reset);
-        assert!(!buf[(12, 3)].modifier.contains(Modifier::BOLD));
+        assert!(buf[(12, 3)].modifier.contains(Modifier::BOLD));
+
+        // 3 行目 (y=4) は似ていないため色なし・太字なし
+        assert_eq!(buf[(12, 4)].fg, ratatui::style::Color::Reset);
+        assert!(!buf[(12, 4)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -1312,12 +1345,91 @@ mod tests {
             header_line.trim_end(),
             "inbox 3 · 30+ days 1 · review 2 · failed 1"
         );
-        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, ratatui::style::Color::Reset);
+        let expected_fg = settings().theme.header;
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, expected_fg);
         assert!(!terminal.backend().buffer()[(0, 0)].modifier.contains(Modifier::BOLD));
 
         app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
         terminal.draw(|f| draw(f, &app)).unwrap();
-        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, ratatui::style::Color::Reset);
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, expected_fg);
         assert!(!terminal.backend().buffer()[(0, 0)].modifier.contains(Modifier::BOLD));
+
+        app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, expected_fg);
+        assert!(!terminal.backend().buffer()[(0, 0)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn header_divider_connects_to_vertical_divider_only_in_two_column_layout() {
+        use crate::queue::{Entry, Job};
+        use std::time::SystemTime;
+
+        let mut store = review_store();
+        store.failed = vec![Entry {
+            id: "100-1".into(),
+            job: Job::Embed {
+                kind: NoteKind::Fleeting,
+                slug: "20261117000001".into(),
+            },
+            attempts: 1,
+            not_before: SystemTime::UNIX_EPOCH,
+            last_error: Some("err".into()),
+        }];
+        let mut app = App::new(Box::new(store), settings());
+
+        // 幅 80 以上: inbox / review / failed の各画面で横線に '┬' があり、下の縦線 '│' と位置が一致する
+        for screen in [
+            render(&app, 80, 10),
+            {
+                app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+                render(&app, 80, 10)
+            },
+            {
+                app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+                render(&app, 80, 10)
+            },
+        ] {
+            let mut lines = screen.lines();
+            let _header = lines.next().unwrap();
+            let divider = lines.next().unwrap();
+            let body = lines.next().unwrap();
+            assert_eq!(divider.chars().count(), 80, "{screen}");
+            assert_eq!(divider.matches('┬').count(), 1, "{divider}");
+            assert!(divider.chars().all(|c| c == '─' || c == '┬'), "{divider}");
+            let tee_col = divider[..divider.find('┬').unwrap()].width();
+            let bar_col = body[..body.find('│').unwrap()].width();
+            assert_eq!(tee_col, bar_col, "{screen}");
+        }
+
+        // 幅 79 (80 未満): どの画面も '┬' 無しの横線になる
+        for screen in [
+            {
+                app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                render(&app, 79, 10)
+            },
+            {
+                app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+                render(&app, 79, 10)
+            },
+            {
+                app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+                render(&app, 79, 10)
+            },
+        ] {
+            let divider = screen.lines().nth(1).unwrap();
+            assert_eq!(divider.chars().count(), 79, "{screen}");
+            assert!(!divider.contains('┬'), "{divider}");
+            assert!(divider.chars().all(|c| c == '─'), "{divider}");
+        }
+
+        // 提案なしのレビュー画面 (左右に分けない): 幅 80 でも '┬' は付かない
+        let mut empty_app = App::new(Box::new(FakeStore::default()), settings());
+        empty_app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        let empty_review = render(&empty_app, 80, 10);
+        let divider = empty_review.lines().nth(1).unwrap();
+        assert_eq!(divider.chars().count(), 80, "{empty_review}");
+        assert!(!divider.contains('┬'), "{divider}");
+        assert!(divider.chars().all(|c| c == '─'), "{divider}");
     }
 }
