@@ -333,19 +333,12 @@ fn draw_inbox_detail(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let similar = app.current_similar_permanent();
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Similar permanent notes",
-        Style::default().fg(theme.header).add_modifier(Modifier::BOLD),
-    )));
-    if app.is_similar_permanent_loading() {
-        lines.push(Line::from(Span::styled("loading...", Style::default().fg(theme.dim))));
-    } else if similar.is_empty() {
-        lines.push(Line::from(Span::styled("none", Style::default().fg(theme.dim))));
-    } else {
+    if !similar.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("similar", Style::default().fg(theme.dim))));
         for near in similar {
             let title = near.title.as_deref().unwrap_or(&near.slug);
-            lines.push(Line::from(format!("{title} ({:.2})", near.similarity)));
+            lines.push(Line::from(format!("{title}({:.2})", near.similarity)));
         }
     }
 
@@ -1136,13 +1129,15 @@ mod tests {
         // 3 行に折り返す (幅だけで数えると 2 行)
         let line = ["a", "b", "c"].map(|c| c.repeat(20)).join(" ");
         let mut store = three_store();
-        store.inbox[0].body = [line.as_str(); 10].join("\n");
+        let mut body_lines = vec![line; 10];
+        body_lines.push("tail-marker".into());
+        store.inbox[0].body = body_lines.join("\n");
         let mut app = App::new(Box::new(store), settings());
         for _ in 0..20 {
             app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         }
         let out = render(&app, 80, 20);
-        assert!(out.contains("none"), "{out}");
+        assert!(out.contains("tail-marker"), "{out}");
     }
 
     #[test]
@@ -1196,7 +1191,7 @@ mod tests {
     }
 
     #[test]
-    fn inbox_detail_shows_loading_while_similar_permanent_is_pending() {
+    fn inbox_detail_omits_similar_section_while_loading_and_when_empty() {
         use std::cell::RefCell;
         use std::rc::Rc;
 
@@ -1207,13 +1202,61 @@ mod tests {
         let mut app = App::new(Box::new(Rc::clone(&store)), settings());
 
         let loading = render(&app, 100, 20);
-        assert!(loading.contains("loading..."), "{loading}");
+        assert!(!loading.contains("loading..."), "{loading}");
+        assert!(!loading.contains("similar"), "{loading}");
+        assert!(!loading.contains("Similar permanent notes"), "{loading}");
+        assert!(!loading.contains("none"), "{loading}");
 
         store.borrow_mut().flush_background();
         app.poll_background();
         let done = render(&app, 100, 20);
         assert!(!done.contains("loading..."), "{done}");
-        assert!(done.contains("none"), "{done}");
+        assert!(!done.contains("similar"), "{done}");
+        assert!(!done.contains("Similar permanent notes"), "{done}");
+        assert!(!done.contains("none"), "{done}");
+    }
+
+    #[test]
+    fn inbox_detail_shows_similar_permanent_with_dim_heading_and_compact_score() {
+        use crate::notes::Near;
+
+        let mut store = three_store();
+        store.similar_permanent.insert(
+            (NoteKind::Fleeting, "20261117000001".into()),
+            vec![Near {
+                kind: NoteKind::Permanent,
+                slug: "p1".into(),
+                title: Some("近いノート".into()),
+                body: "本文".into(),
+                similarity: 0.72,
+            }],
+        );
+        let app = App::new(Box::new(store), settings());
+
+        let out = render(&app, 100, 20);
+        assert!(out.contains("similar"), "{out}");
+        assert!(out.contains("近いノート(0.72)"), "{out}");
+        assert!(!out.contains("Similar permanent notes"), "{out}");
+        assert!(!out.contains("近いノート (0.72)"), "{out}");
+
+        let backend = TestBackend::new(100, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let (sx, sy) = (0..100u16)
+            .flat_map(|x| (0..20u16).map(move |y| (x, y)))
+            .find(|&(x, y)| {
+                "similar"
+                    .chars()
+                    .enumerate()
+                    .all(|(i, ch)| x + (i as u16) < 100 && buf[(x + i as u16, y)].symbol() == ch.to_string())
+            })
+            .expect("similar heading not found in buffer");
+        for i in 0.."similar".len() as u16 {
+            let cell = &buf[(sx + i, sy)];
+            assert_eq!(cell.fg, settings().theme.dim);
+            assert!(!cell.modifier.contains(Modifier::BOLD));
+        }
     }
 
     #[test]

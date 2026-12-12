@@ -379,14 +379,6 @@ impl App {
         self.set_error(err);
     }
 
-    pub fn is_similar_permanent_loading(&self) -> bool {
-        let Some(item) = self.current_item() else {
-            return false;
-        };
-        let key = (item.kind, item.slug.clone());
-        !self.similar_cache.contains_key(&key) && self.similar_pending.contains(&key)
-    }
-
     pub fn poll_background(&mut self) -> bool {
         let changed = self.poll_background_inner();
         self.restore_failed_write();
@@ -2869,12 +2861,11 @@ mod tests {
         let store = Rc::new(RefCell::new(raw));
         let mut app = App::new(Box::new(Rc::clone(&store)), settings());
         assert!(app.has_pending_loads());
-        assert!(app.is_similar_permanent_loading());
         assert!(store.borrow().calls.iter().any(|c| c == "similar_permanent"));
 
         store.borrow_mut().flush_background();
         assert!(app.poll_background());
-        assert!(!app.is_similar_permanent_loading());
+        assert!(!app.has_pending_loads());
         assert_eq!(app.current_similar_permanent()[0].slug, "p1");
     }
 
@@ -2902,19 +2893,17 @@ mod tests {
 
         // 起動直後はバックグラウンド取得中
         assert!(app.has_pending_loads());
-        assert!(app.is_similar_permanent_loading());
 
         // 未取得のノートへカーソル移動してもブロックしない
         app.on_key(key('j'));
         assert_eq!(app.cursor(), 1);
-        assert!(app.is_similar_permanent_loading());
+        assert!(app.has_pending_loads());
         assert!(app.current_similar_permanent().is_empty());
 
         // バックグラウンド完了後に反映される
         store.borrow_mut().flush_background();
         assert!(app.poll_background());
         assert!(!app.has_pending_loads());
-        assert!(!app.is_similar_permanent_loading());
         assert_eq!(app.current_similar_permanent().len(), 1);
         assert_eq!(app.current_similar_permanent()[0].slug, "p1");
 
@@ -2943,7 +2932,7 @@ mod tests {
 
         // 古い世代の結果は無視される
         assert!(!app.poll_background());
-        assert!(app.is_similar_permanent_loading());
+        assert!(app.has_pending_loads());
     }
 
     #[test]
