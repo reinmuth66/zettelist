@@ -31,10 +31,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Constraint::Min(0),
     ];
     if has_write {
-        constraints.push(Constraint::Length(3));
+        constraints.push(Constraint::Length(4));
     }
     if has_promote {
-        constraints.push(Constraint::Length(2));
+        constraints.push(Constraint::Length(3));
     }
     if has_confirm {
         constraints.push(Constraint::Length(1));
@@ -613,6 +613,11 @@ fn draw_write_form(frame: &mut Frame, app: &App, area: Rect) {
             frame.set_cursor_position((cx, row2.y));
         }
     }
+
+    if area.height < 4 {
+        return;
+    }
+    draw_horizontal_divider(frame, Rect::new(area.x, area.y + 3, area.width, 1), None);
 }
 
 fn render_source_field(
@@ -672,6 +677,11 @@ fn draw_promote_title(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(line), row);
     let cx = (row.x + prefix_w + col).min(row.x + row.width.saturating_sub(1));
     frame.set_cursor_position((cx, row.y));
+
+    if area.height < 3 {
+        return;
+    }
+    draw_horizontal_divider(frame, Rect::new(area.x, area.y + 2, area.width, 1), None);
 }
 
 fn draw_failed(frame: &mut Frame, app: &App, area: Rect) {
@@ -1480,7 +1490,7 @@ mod tests {
     }
 
     #[test]
-    fn write_form_uses_top_divider_and_bar_separators_with_cursor_at_input_start() {
+    fn write_form_uses_dividers_and_bar_separators_with_cursor_at_input_start() {
         let mut app = App::new(Box::new(three_store()), settings());
         app.on_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
 
@@ -1493,35 +1503,39 @@ mod tests {
             assert!(!screen.contains(ch), "unexpected border char {ch}:\n{screen}");
         }
         let lines: Vec<&str> = screen.lines().collect();
-        // 下 3 行が書く欄: 横線 + note + source
-        let top = lines[9];
-        let note_row = lines[10];
-        let src_row = lines[11];
+        // 下 4 行が書く欄: 横線 + note + source + 横線
+        let top = lines[8];
+        let note_row = lines[9];
+        let src_row = lines[10];
+        let bottom = lines[11];
         assert_eq!(top.chars().count(), 60, "{screen}");
         assert!(top.chars().all(|c| c == '─'), "{top}");
         assert!(note_row.starts_with("note   │ "), "{note_row}");
         assert!(src_row.starts_with("source │ "), "{src_row}");
+        assert_eq!(bottom.chars().count(), 60, "{screen}");
+        assert!(bottom.chars().all(|c| c == '─'), "{bottom}");
 
-        // カーソルは note 行の入力先頭 (x = "note   │ ".width() = 9, y = 10)
+        // カーソルは note 行の入力先頭 (x = "note   │ ".width() = 9, y = 9)
         let pos = terminal.get_cursor_position().unwrap();
-        assert_eq!((pos.x, pos.y), (9, 10));
+        assert_eq!((pos.x, pos.y), (9, 9));
 
-        // フォーカス見出しと │ の色を確認
+        // 上下の横線の色と、フォーカス見出しと │ の色を確認
         let buf = terminal.backend().buffer();
-        assert_eq!(buf[(0, 10)].fg, settings().theme.cursor);
-        assert!(buf[(0, 10)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(0, 11)].fg, buf[(0, 8)].fg);
+        assert_eq!(buf[(0, 9)].fg, settings().theme.cursor);
+        assert!(buf[(0, 9)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(7, 9)].symbol(), "│");
+        assert_eq!(buf[(7, 9)].fg, settings().theme.dim);
+        assert_eq!(buf[(0, 10)].fg, settings().theme.dim);
+        assert!(!buf[(0, 10)].modifier.contains(Modifier::BOLD));
         assert_eq!(buf[(7, 10)].symbol(), "│");
         assert_eq!(buf[(7, 10)].fg, settings().theme.dim);
-        assert_eq!(buf[(0, 11)].fg, settings().theme.dim);
-        assert!(!buf[(0, 11)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buf[(7, 11)].symbol(), "│");
-        assert_eq!(buf[(7, 11)].fg, settings().theme.dim);
 
-        // Tab で source に移るとカーソルが source 行の入力先頭 (x = 9, y = 11) になる
+        // Tab で source に移るとカーソルが source 行の入力先頭 (x = 9, y = 10) になる
         app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         terminal.draw(|f| draw(f, &app)).unwrap();
         let pos = terminal.get_cursor_position().unwrap();
-        assert_eq!((pos.x, pos.y), (9, 11));
+        assert_eq!((pos.x, pos.y), (9, 10));
     }
 
     #[test]
@@ -1542,17 +1556,19 @@ mod tests {
 
         let screen = render(&app, 100, 12);
         let lines: Vec<&str> = screen.lines().collect();
-        let src_loc_row = lines[11];
+        let src_loc_row = lines[10];
         assert!(src_loc_row.starts_with("source │ 978-4-00-000000-0"), "{src_loc_row}");
         assert!(src_loc_row.contains("locator │ p.42"), "{src_loc_row}");
+        assert_eq!(lines[11].chars().count(), 100, "{screen}");
+        assert!(lines[11].chars().all(|c| c == '─'), "{}", lines[11]);
 
         // 幅 100 の 60%/40% 分割で locator 欄の左端は x=60、"locator │ " は幅 10 なのでカーソルは x=70
         let pos = terminal.get_cursor_position().unwrap();
-        assert_eq!((pos.x, pos.y), (70, 11));
+        assert_eq!((pos.x, pos.y), (70, 10));
     }
 
     #[test]
-    fn promote_title_uses_top_divider_and_bar_separator_with_cursor_at_input_start() {
+    fn promote_title_uses_dividers_and_bar_separator_with_cursor_at_input_start() {
         let mut app = App::new(Box::new(three_store()), settings());
         app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         app.on_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
@@ -1566,15 +1582,21 @@ mod tests {
             assert!(!screen.contains(ch), "unexpected border char {ch}:\n{screen}");
         }
         let lines: Vec<&str> = screen.lines().collect();
-        // 下 2 行が題の欄: 横線 + title
-        let top = lines[10];
-        let title_row = lines[11];
+        // 下 3 行が題の欄: 横線 + title + 横線
+        let top = lines[9];
+        let title_row = lines[10];
+        let bottom = lines[11];
         assert_eq!(top.chars().count(), 60, "{screen}");
         assert!(top.chars().all(|c| c == '─'), "{top}");
         assert!(title_row.starts_with("title │ "), "{title_row}");
+        assert_eq!(bottom.chars().count(), 60, "{screen}");
+        assert!(bottom.chars().all(|c| c == '─'), "{bottom}");
 
-        // カーソルは title 行の入力先頭 (x = "title │ ".width() = 8, y = 11)
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(0, 11)].fg, buf[(0, 9)].fg);
+
+        // カーソルは title 行の入力先頭 (x = "title │ ".width() = 8, y = 10)
         let pos = terminal.get_cursor_position().unwrap();
-        assert_eq!((pos.x, pos.y), (8, 11));
+        assert_eq!((pos.x, pos.y), (8, 10));
     }
 }
