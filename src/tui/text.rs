@@ -37,6 +37,16 @@ pub fn short_date(slug: &str) -> &str {
     }
 }
 
+/// ノートの slug (`YYYYMMDDHHMMSS`) から `MM/DD` を返す。14 桁でなければそのまま。
+pub fn slash_date(slug: &str) -> String {
+    let s = short_date(slug);
+    if slug.len() == 14 && slug.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{}/{}", &s[..2], &s[2..4])
+    } else {
+        s.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,5 +71,12 @@ mod tests {
     fn short_date_from_slug() {
         assert_eq!(short_date("20261118093000"), "1118");
         assert_eq!(short_date("x"), "x");
+    }
+
+    #[test]
+    fn slash_date_from_slug() {
+        assert_eq!(slash_date("20261212093000"), "12/12");
+        assert_eq!(slash_date("20260105093000"), "01/05");
+        assert_eq!(slash_date("x"), "x");
     }
 }

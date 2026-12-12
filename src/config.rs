@@ -85,7 +85,7 @@ impl Default for LinkConfig {
         Self {
             candidates: 5,
             min_similarity: 0.0,
-            inbox_similarity: 0.0,
+            inbox_similarity: 0.6,
         }
     }
 }
@@ -158,6 +158,7 @@ mod tests {
         assert_eq!(c.omnigraph.graph, "zettelkasten");
         assert_eq!(c.omnigraph.server, "http://127.0.0.1:8080");
         assert!(!c.backup.push);
+        assert_eq!(c.link.inbox_similarity, 0.6);
         assert_eq!(c.link.candidates, 5);
         assert!(!c.ui.locator);
     }
@@ -191,11 +192,11 @@ mod tests {
     #[test]
     fn theme_and_keys_are_read() {
         let c = Config::from_toml_str(
-            "[theme]\nsimilar = \"red\"\n[keys.inbox]\ndelete = [\"D\"]\n",
+            "[theme]\nold = \"red\"\n[keys.inbox]\ndelete = [\"D\"]\n",
             Path::new("/h"),
         )
         .unwrap();
-        assert_eq!(c.theme.get("similar").and_then(|v| v.as_str()), Some("red"));
+        assert_eq!(c.theme.get("old").and_then(|v| v.as_str()), Some("red"));
         assert_eq!(
             c.keys
                 .get("inbox")
@@ -210,7 +211,7 @@ mod tests {
     fn theme_and_keys_accept_any_shape() {
         for toml in [
             "theme = \"red\"\nkeys = 123\n",
-            "[theme]\nsimilar = 42\n[keys.inbox]\ndown = \"j\"\n",
+            "[theme]\nold = 42\n[keys.inbox]\ndown = \"j\"\n",
             "[keys]\ninbox = [\"bad\"]\n",
         ] {
             assert!(Config::from_toml_str(toml, Path::new("/h")).is_ok(), "toml: {toml}");

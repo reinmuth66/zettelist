@@ -492,29 +492,43 @@ pub struct Note {
     pub created: DateTime<Utc>,
 }
 
+fn show_note_of_kind(og: &Omnigraph, kind: NoteKind, slug: &str) -> Result<Option<Note>, Error> {
+    let title = if kind == NoteKind::Permanent { ", $n.title as title" } else { "" };
+    let q = format!(
+        "query q($s: String) {{ match {{ $n: {t} {{ slug: $s }} }} \
+         return {{ $n.slug as slug, $n.body as body, $n.created as created{title} }} }}",
+        t = kind.node_type(),
+    );
+    let rows = og.query(BRANCH, &q, json!({ "s": slug }))?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    let created = text(r, "created")
+        .and_then(|s| parse_created(&s))
+        .ok_or_else(|| Error::Permanent(format!("cannot read created: {r:?}")))?
+        .and_utc();
+    Ok(Some(Note {
+        kind,
+        slug: slug.to_string(),
+        title: text(r, "title"),
+        body: r.get("body").and_then(Value::as_str).unwrap_or_default().to_string(),
+        created,
+    }))
+}
+
+/// Permanent ノートを 1 件返す。なければ `Error::Invalid`。
+pub fn show_permanent(og: &Omnigraph, slug: &str) -> Result<Note, Error> {
+    show_note_of_kind(og, NoteKind::Permanent, slug)?
+        .ok_or_else(|| Error::Invalid(format!("note '{slug}' does not exist")))
+}
+
 /// slug のノートを、Fleeting、Literature、Permanent の順に探して返す。
 /// どれにもなければ `Error::Invalid`。
 pub fn show_note(og: &Omnigraph, slug: &str) -> Result<Note, Error> {
     for kind in [NoteKind::Fleeting, NoteKind::Literature, NoteKind::Permanent] {
-        let title = if kind == NoteKind::Permanent { ", $n.title as title" } else { "" };
-        let q = format!(
-            "query q($s: String) {{ match {{ $n: {t} {{ slug: $s }} }} \
-             return {{ $n.slug as slug, $n.body as body, $n.created as created{title} }} }}",
-            t = kind.node_type(),
-        );
-        let rows = og.query(BRANCH, &q, json!({ "s": slug }))?;
-        let Some(r) = rows.first() else { continue };
-        let created = text(r, "created")
-            .and_then(|s| parse_created(&s))
-            .ok_or_else(|| Error::Permanent(format!("cannot read created: {r:?}")))?
-            .and_utc();
-        return Ok(Note {
-            kind,
-            slug: slug.to_string(),
-            title: text(r, "title"),
-            body: r.get("body").and_then(Value::as_str).unwrap_or_default().to_string(),
-            created,
-        });
+        if let Some(note) = show_note_of_kind(og, kind, slug)? {
+            return Ok(note);
+        }
     }
     Err(Error::Invalid(format!("note '{slug}' does not exist")))
 }
