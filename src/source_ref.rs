@@ -153,17 +153,32 @@ fn parse_known_url(s: &str) -> Option<String> {
     }
 }
 
+/// URL のパスセグメント用にパーセントエンコードする。
+/// RFC 3986 の非予約文字 (英数字と `-._~`) と `/` はそのまま残す。
+fn percent_encode_path(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// 正規化済みの出典 ID から、ブラウザで開く URL を作る。スラッグなど URL にできないものは `None`。
 pub fn source_url(id: &str) -> Option<String> {
     if let Some(url) = id.strip_prefix("url:") {
         Some(url.to_string())
     } else if let Some(doi) = id.strip_prefix("doi:") {
-        Some(format!("https://doi.org/{doi}"))
+        Some(format!("https://doi.org/{}", percent_encode_path(doi)))
     } else if let Some(arxiv) = id.strip_prefix("arxiv:") {
-        Some(format!("https://arxiv.org/abs/{arxiv}"))
+        Some(format!("https://arxiv.org/abs/{}", percent_encode_path(arxiv)))
     } else {
         id.strip_prefix("isbn:")
-            .map(|isbn| format!("https://books.google.com/books?vid=ISBN{isbn}"))
+            .map(|isbn| format!("https://books.google.com/books?vid=ISBN{}", percent_encode_path(isbn)))
     }
 }
 
@@ -264,6 +279,7 @@ mod tests {
     }
     #[test]
     fn source_url_for_each_id_kind() {
+        assert_eq!(source_url("doi:10.1000/xyz123").as_deref(), Some("https://doi.org/10.1000/xyz123"));
         assert_eq!(source_url("doi:10.1145/x").as_deref(), Some("https://doi.org/10.1145/x"));
         assert_eq!(source_url("arxiv:2401.01234").as_deref(), Some("https://arxiv.org/abs/2401.01234"));
         assert_eq!(
@@ -272,6 +288,17 @@ mod tests {
         );
         assert_eq!(source_url("url:https://a.example/b").as_deref(), Some("https://a.example/b"));
         assert_eq!(source_url("x"), None);
+    }
+    #[test]
+    fn source_url_percent_encodes_doi_special_chars() {
+        assert_eq!(
+            source_url("doi:10.1002/(sici)1097-4571(199806)49:8<693::aid-asi4>3.0.co;2-o").as_deref(),
+            Some("https://doi.org/10.1002/%28sici%291097-4571%28199806%2949%3A8%3C693%3A%3Aaid-asi4%3E3.0.co%3B2-o")
+        );
+        assert_eq!(
+            source_url("doi:10.1002/a#b<c>d;e").as_deref(),
+            Some("https://doi.org/10.1002/a%23b%3Cc%3Ed%3Be")
+        );
     }
     #[test]
     fn kind_hint_from_input() {

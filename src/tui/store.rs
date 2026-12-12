@@ -78,6 +78,7 @@ pub trait Store {
     fn discard(&mut self, id: &str) -> Result<(), Error>;
 }
 
+#[derive(Clone)]
 enum BgRequest {
     InboxReload {
         generation: u64,
@@ -95,8 +96,40 @@ enum BgRequest {
     Write(NewNote),
 }
 
+impl BgRequest {
+    fn into_worker_stopped(self) -> BgResult {
+        let err = || Error::Permanent("background worker stopped unexpectedly".to_string());
+        match self {
+            BgRequest::InboxReload { generation } => BgResult::InboxReload {
+                generation,
+                result: Err(err()),
+            },
+            BgRequest::SimilarPermanent {
+                generation,
+                kind,
+                slug,
+                ..
+            } => BgResult::SimilarPermanent {
+                generation,
+                key: (kind, slug),
+                result: Err(err()),
+            },
+            BgRequest::ReviewNote { generation, slug } => BgResult::ReviewNote {
+                generation,
+                slug,
+                result: Err(err()),
+            },
+            BgRequest::Write(note) => BgResult::Write {
+                note,
+                result: Err(err()),
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct WorkQueue {
+    in_flight: Option<BgRequest>,
     writes: VecDeque<NewNote>,
     inbox_reload: Option<u64>,
     urgent_similar: Option<(u64, NoteKind, String, Option<Vec<f32>>)>,
@@ -136,6 +169,56 @@ struct BgWorker {
 
 impl BgWorker {
     fn spawn(og: Omnigraph, paths: Paths, min_similarity: f32) -> Self {
+        Self::spawn_with(move |req| match req {
+            BgRequest::InboxReload { generation } => {
+                let result = (|| -> Result<InboxSnapshot, Error> {
+                    let inbox = notes::inbox(&og)?;
+                    let embeddings = notes::inbox_embeddings(&og)?;
+                    let review_count = review::list_proposals(&og)?.len();
+                    let failed_count = Queue::open(&paths.state)?.failed()?.len();
+                    Ok(InboxSnapshot {
+                        inbox,
+                        embeddings,
+                        review_count,
+                        failed_count,
+                    })
+                })();
+                BgResult::InboxReload { generation, result }
+            }
+            BgRequest::SimilarPermanent {
+                generation,
+                kind,
+                slug,
+                embedding,
+            } => {
+                let result =
+                    ops::similar_permanent_in(&og, min_similarity, kind, &slug, embedding.as_deref());
+                BgResult::SimilarPermanent {
+                    generation,
+                    key: (kind, slug),
+                    result,
+                }
+            }
+            BgRequest::ReviewNote { generation, slug } => {
+                let result = notes::show_permanent(&og, &slug);
+                BgResult::ReviewNote {
+                    generation,
+                    slug,
+                    result,
+                }
+            }
+            BgRequest::Write(note) => {
+                let result = Queue::open(&paths.state)
+                    .and_then(|queue| ops::write_with(&og, &queue, &paths, note.clone()));
+                BgResult::Write { note, result }
+            }
+        })
+    }
+
+    fn spawn_with<F>(mut handle_req: F) -> Self
+    where
+        F: FnMut(BgRequest) -> BgResult + Send + 'static,
+    {
         let queue = Arc::new((Mutex::new(WorkQueue::default()), Condvar::new()));
         let worker_queue = Arc::clone(&queue);
         let (tx, rx) = mpsc::channel();
@@ -148,6 +231,7 @@ impl BgWorker {
                 };
                 loop {
                     if let Some(req) = q.pop() {
+                        q.in_flight = Some(req.clone());
                         break req;
                     }
                     if q.closed {
@@ -159,49 +243,13 @@ impl BgWorker {
                     };
                 }
             };
-            let res = match req {
-                BgRequest::InboxReload { generation } => {
-                    let result = (|| -> Result<InboxSnapshot, Error> {
-                        let inbox = notes::inbox(&og)?;
-                        let embeddings = notes::inbox_embeddings(&og)?;
-                        let review_count = review::list_proposals(&og)?.len();
-                        let failed_count = Queue::open(&paths.state)?.failed()?.len();
-                        Ok(InboxSnapshot {
-                            inbox,
-                            embeddings,
-                            review_count,
-                            failed_count,
-                        })
-                    })();
-                    BgResult::InboxReload { generation, result }
+            let res = handle_req(req);
+            {
+                let (lock, _) = &*worker_queue;
+                if let Ok(mut q) = lock.lock() {
+                    q.in_flight = None;
                 }
-                BgRequest::SimilarPermanent {
-                    generation,
-                    kind,
-                    slug,
-                    embedding,
-                } => {
-                    let result = ops::similar_permanent_in(&og, min_similarity, kind, &slug, embedding.as_deref());
-                    BgResult::SimilarPermanent {
-                        generation,
-                        key: (kind, slug),
-                        result,
-                    }
-                }
-                BgRequest::ReviewNote { generation, slug } => {
-                    let result = notes::show_permanent(&og, &slug);
-                    BgResult::ReviewNote {
-                        generation,
-                        slug,
-                        result,
-                    }
-                }
-                BgRequest::Write(note) => {
-                    let result = Queue::open(&paths.state)
-                        .and_then(|queue| ops::write_with(&og, &queue, &paths, note.clone()));
-                    BgResult::Write { note, result }
-                }
-            };
+            }
             if tx.send(res).is_err() {
                 return;
             }
@@ -215,9 +263,7 @@ impl BgWorker {
 
     fn request_inbox_reload(&self, generation: u64) {
         let (lock, cvar) = &*self.queue;
-        let Ok(mut q) = lock.lock() else {
-            return;
-        };
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.inbox_reload = Some(generation);
         cvar.notify_one();
     }
@@ -231,9 +277,7 @@ impl BgWorker {
         urgent: bool,
     ) {
         let (lock, cvar) = &*self.queue;
-        let Ok(mut q) = lock.lock() else {
-            return;
-        };
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.prefetch.retain(|r| {
             !matches!(r, BgRequest::SimilarPermanent { kind: k, slug: s, .. } if *k == kind && *s == slug)
         });
@@ -278,9 +322,7 @@ impl BgWorker {
 
     fn request_review_note(&self, generation: u64, slug: String, urgent: bool) {
         let (lock, cvar) = &*self.queue;
-        let Ok(mut q) = lock.lock() else {
-            return;
-        };
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.prefetch
             .retain(|r| !matches!(r, BgRequest::ReviewNote { slug: s, .. } if *s == slug));
         if urgent {
@@ -294,9 +336,7 @@ impl BgWorker {
 
     fn clear_pending_similar(&self) {
         let (lock, _) = &*self.queue;
-        let Ok(mut q) = lock.lock() else {
-            return;
-        };
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.urgent_similar = None;
         q.prefetch
             .retain(|r| !matches!(r, BgRequest::SimilarPermanent { .. }));
@@ -304,22 +344,43 @@ impl BgWorker {
 
     fn clear_pending_review_notes(&self) {
         let (lock, _) = &*self.queue;
-        let Ok(mut q) = lock.lock() else {
-            return;
-        };
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.urgent_notes.clear();
         q.prefetch.retain(|r| !matches!(r, BgRequest::ReviewNote { .. }));
     }
 
     fn poll(&self) -> Vec<BgResult> {
-        self.rx.try_iter().collect()
+        let mut results = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(res) => results.push(res),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            let (lock, _) = &*self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(req) = q.in_flight.take() {
+                results.push(req.into_worker_stopped());
+            }
+            while let Some(req) = q.pop() {
+                results.push(req.into_worker_stopped());
+            }
+        }
+        results
     }
 }
 
 impl Drop for BgWorker {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.queue;
-        if let Ok(mut q) = lock.lock() {
+        {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             // 読み出しは捨てる。書き込みは worker が済ませてから終わる (メモを失わないため)
             q.inbox_reload = None;
             q.urgent_similar = None;
@@ -743,4 +804,205 @@ impl Store for std::rc::Rc<std::cell::RefCell<FakeStore>> {
     fn retry(&mut self, id: &str) -> Result<Done<()>, Error> { self.borrow_mut().retry(id) }
     fn retry_all(&mut self) -> Result<Done<usize>, Error> { self.borrow_mut().retry_all() }
     fn discard(&mut self, id: &str) -> Result<(), Error> { self.borrow_mut().discard(id) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::app::{App, Effect, MessageKind, Settings};
+    use crate::tui::keys::Keymap;
+    use crate::tui::theme::Theme;
+    use chrono::Local;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::{Duration, Instant};
+
+    fn test_note(body: &str) -> NewNote {
+        NewNote {
+            body: body.to_string(),
+            source: None,
+            locator: None,
+            created: Local::now(),
+        }
+    }
+
+    fn wait_for_worker_exit(worker: &BgWorker) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            assert!(Instant::now() < deadline, "worker thread did not finish in time");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn bg_worker_reports_in_flight_and_queued_writes_when_thread_panics() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (panic_tx, panic_rx) = mpsc::channel();
+        let worker = BgWorker::spawn_with(move |_req| {
+            let _ = started_tx.send(());
+            let _ = panic_rx.recv();
+            panic!("boom");
+        });
+
+        worker.request_write(test_note("first"));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.request_write(test_note("second"));
+        panic_tx.send(()).unwrap();
+        wait_for_worker_exit(&worker);
+
+        let results = worker.poll();
+        assert_eq!(results.len(), 2);
+        let bodies: Vec<String> = results
+            .into_iter()
+            .map(|r| match r {
+                BgResult::Write { note, result } => {
+                    assert!(matches!(result, Err(Error::Permanent(_))));
+                    note.body
+                }
+                other => panic!("unexpected result: {other:?}"),
+            })
+            .collect();
+        assert_eq!(bodies, vec!["first", "second"]);
+
+        // スレッド終了後の追加依頼もすべて Err で返る
+        worker.request_write(test_note("third"));
+        worker.request_inbox_reload(1);
+        worker.request_similar_permanent(2, NoteKind::Fleeting, "s1".into(), None, true);
+        worker.request_review_note(3, "p1".into(), true);
+
+        let after = worker.poll();
+        assert_eq!(after.len(), 4);
+        assert!(after.iter().any(|r| matches!(
+            r,
+            BgResult::Write { note, result: Err(Error::Permanent(_)) } if note.body == "third"
+        )));
+        assert!(after.iter().any(|r| matches!(
+            r,
+            BgResult::InboxReload { generation: 1, result: Err(Error::Permanent(_)) }
+        )));
+        assert!(after.iter().any(|r| matches!(
+            r,
+            BgResult::SimilarPermanent { generation: 2, key: (NoteKind::Fleeting, s), result: Err(Error::Permanent(_)) } if s == "s1"
+        )));
+        assert!(after.iter().any(|r| matches!(
+            r,
+            BgResult::ReviewNote { generation: 3, slug, result: Err(Error::Permanent(_)) } if slug == "p1"
+        )));
+    }
+
+    struct BgTestStore {
+        inner: FakeStore,
+        bg: BgWorker,
+    }
+
+    impl Store for BgTestStore {
+        fn inbox(&mut self) -> Result<Vec<InboxItem>, Error> { self.inner.inbox() }
+        fn inbox_embeddings(&mut self) -> Result<HashMap<(NoteKind, String), Vec<f32>>, Error> {
+            self.inner.inbox_embeddings()
+        }
+        fn request_inbox_reload(&mut self, generation: u64) {
+            self.bg.request_inbox_reload(generation);
+        }
+        fn request_similar_permanent(
+            &mut self,
+            generation: u64,
+            kind: NoteKind,
+            slug: &str,
+            embedding: Option<Vec<f32>>,
+            urgent: bool,
+        ) {
+            self.bg
+                .request_similar_permanent(generation, kind, slug.to_string(), embedding, urgent);
+        }
+        fn clear_pending_similar(&mut self) { self.bg.clear_pending_similar(); }
+        fn sources(&mut self) -> Result<Vec<SourceSummary>, Error> { self.inner.sources() }
+        fn request_write(&mut self, note: NewNote) { self.bg.request_write(note); }
+        fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> {
+            self.inner.promote(from, title, body)
+        }
+        fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error> { self.inner.delete(notes) }
+        fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error> { self.inner.proposals() }
+        fn request_review_note(&mut self, generation: u64, slug: &str, urgent: bool) {
+            self.bg.request_review_note(generation, slug.to_string(), urgent);
+        }
+        fn clear_pending_review_notes(&mut self) { self.bg.clear_pending_review_notes(); }
+        fn poll_background(&mut self) -> Vec<BgResult> { self.bg.poll() }
+        fn hubs(&mut self) -> Result<Vec<HubSummary>, Error> { self.inner.hubs() }
+        fn decide(&mut self, key: &str, decision: Option<Decision>) -> Result<(), Error> {
+            self.inner.decide(key, decision)
+        }
+        fn rehub(&mut self, key: &str, hub: &str) -> Result<Rehubbed, Error> { self.inner.rehub(key, hub) }
+        fn unrehub(&mut self, r: &Rehubbed) -> Result<(), Error> { self.inner.unrehub(r) }
+        fn merge(&mut self) -> Result<Done<Summary>, Error> { self.inner.merge() }
+        fn failed(&mut self) -> Result<Vec<Entry>, Error> { self.inner.failed() }
+        fn retry(&mut self, id: &str) -> Result<Done<()>, Error> { self.inner.retry(id) }
+        fn retry_all(&mut self) -> Result<Done<usize>, Error> { self.inner.retry_all() }
+        fn discard(&mut self, id: &str) -> Result<(), Error> { self.inner.discard(id) }
+    }
+
+    #[test]
+    fn app_recovers_from_bg_worker_panic() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (panic_tx, panic_rx) = mpsc::channel();
+        let bg = BgWorker::spawn_with(move |req| match req {
+            BgRequest::Write(_) => {
+                let _ = started_tx.send(());
+                let _ = panic_rx.recv();
+                panic!("worker crashed during write");
+            }
+            other => other.into_worker_stopped(),
+        });
+
+        let store = BgTestStore {
+            inner: FakeStore::default(),
+            bg,
+        };
+        let settings = Settings {
+            inbox_similarity: 0.5,
+            locator: false,
+            theme: Theme::default(),
+            keys: Keymap::default(),
+        };
+        let mut app = App::new(Box::new(store), settings);
+
+        // 書き込みフォームを開いて送信する
+        app.on_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        app.on_paste("unsaved memo");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(app.is_saving());
+
+        // 保存中に q を押して終了を予約する
+        assert_eq!(
+            app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            None
+        );
+        assert!(app.is_quit_pending());
+
+        // ワーカーを panic させる
+        panic_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.poll_background() {
+            assert!(Instant::now() < deadline, "app did not observe worker panic");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Saving... が消え、書いた中身が欄に戻り、エラーが出て、終了予約も外れる
+        assert!(!app.is_saving());
+        assert!(!app.is_quit_pending());
+        assert!(!app.has_pending_loads());
+        let form = app.write_form().expect("write form should be restored");
+        assert_eq!(form.body.text(), "unsaved memo");
+        assert_eq!(app.message_kind(), Some(MessageKind::Error));
+        assert!(app.message().is_some_and(|m| m.contains("stopped")));
+
+        // フォームを閉じてレビュー画面へ行って戻っても、読み込み待ちが残らず終了できる
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!app.has_pending_loads());
+        assert_eq!(
+            app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            Some(Effect::Quit)
+        );
+    }
 }
