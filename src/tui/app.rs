@@ -7,7 +7,7 @@ use crate::source_ref::{kind_hint, source_url};
 use crate::tui::draft;
 use crate::tui::input::LineInput;
 use crate::tui::keys::{Action, Keymap, Resolved, Screen};
-use crate::tui::store::{BgResult, Store};
+use crate::tui::store::{BgResult, InboxSnapshot, Store};
 use crate::tui::theme::Theme;
 use chrono::{DateTime, Local, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -136,6 +136,8 @@ pub struct App {
     similar_cache: HashMap<(NoteKind, String), Vec<Near>>,
     similar_pending: HashSet<(NoteKind, String)>,
     inbox_generation: u64,
+    inbox_reload_generation: u64,
+    inbox_reload_pending: bool,
     selected: HashSet<(NoteKind, String)>,
     cursor: usize,
     detail_scroll: Cell<u16>,
@@ -182,6 +184,8 @@ impl App {
             similar_cache: HashMap::new(),
             similar_pending: HashSet::new(),
             inbox_generation: 0,
+            inbox_reload_generation: 0,
+            inbox_reload_pending: false,
             selected: HashSet::new(),
             cursor: 0,
             detail_scroll: Cell::new(0),
@@ -239,6 +243,8 @@ impl App {
     }
 
     pub fn reload_inbox(&mut self) {
+        self.inbox_reload_generation = self.inbox_reload_generation.wrapping_add(1);
+        self.inbox_reload_pending = false;
         self.inbox_generation = self.inbox_generation.wrapping_add(1);
         self.similar_cache.clear();
         self.similar_pending.clear();
@@ -335,8 +341,60 @@ impl App {
         }
     }
 
+    fn return_to_inbox(&mut self) {
+        self.screen = Screen::Inbox;
+        self.show_help = false;
+        self.inbox_reload_generation = self.inbox_reload_generation.wrapping_add(1);
+        self.inbox_reload_pending = true;
+        self.store.request_inbox_reload(self.inbox_reload_generation);
+        self.poll_background();
+    }
+
+    fn apply_inbox_snapshot(&mut self, mut snapshot: InboxSnapshot) {
+        let current_key = self.current_item().map(|i| (i.kind, i.slug.clone()));
+        snapshot
+            .inbox
+            .sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.slug.cmp(&b.slug)));
+        self.inbox = snapshot.inbox;
+        if self.inbox.is_empty() {
+            self.cursor = 0;
+            self.selected.clear();
+            self.detail_scroll.set(0);
+        } else {
+            let kept = current_key.and_then(|(kind, slug)| {
+                self.inbox.iter().position(|i| i.kind == kind && i.slug == slug)
+            });
+            match kept {
+                Some(idx) => {
+                    self.cursor = idx;
+                }
+                None => {
+                    self.cursor = self.cursor.min(self.inbox.len() - 1);
+                    self.detail_scroll.set(0);
+                }
+            }
+            self.selected
+                .retain(|k| self.inbox.iter().any(|i| i.kind == k.0 && i.slug == k.1));
+        }
+        self.embeddings = snapshot.embeddings;
+        self.review_count = snapshot.review_count;
+        self.failed_count = snapshot.failed_count;
+
+        self.inbox_generation = self.inbox_generation.wrapping_add(1);
+        self.similar_cache.clear();
+        self.similar_pending.clear();
+        self.store.clear_pending_similar();
+        if self.screen == Screen::Inbox {
+            self.ensure_similar_permanent();
+            self.prefetch_similar_permanent();
+        }
+    }
+
     pub fn has_pending_loads(&self) -> bool {
-        !self.similar_pending.is_empty() || !self.review_notes_pending.is_empty() || self.saving > 0
+        !self.similar_pending.is_empty()
+            || !self.review_notes_pending.is_empty()
+            || self.inbox_reload_pending
+            || self.saving > 0
     }
 
     /// 裏で書き込み中のメモがあるか。
@@ -387,61 +445,78 @@ impl App {
 
     fn poll_background_inner(&mut self) -> bool {
         let mut changed = false;
-        for ev in self.store.poll_background() {
-            match ev {
-                BgResult::SimilarPermanent {
-                    generation,
-                    key,
-                    result,
-                } => {
-                    if generation != self.inbox_generation {
-                        continue;
-                    }
-                    self.similar_pending.remove(&key);
-                    match result {
-                        Ok(list) => {
-                            self.similar_cache.insert(key, list);
+        loop {
+            let events = self.store.poll_background();
+            if events.is_empty() {
+                break;
+            }
+            for ev in events {
+                match ev {
+                    BgResult::InboxReload { generation, result } => {
+                        if generation != self.inbox_reload_generation {
+                            continue;
                         }
-                        Err(e) => {
-                            let is_current = self
-                                .current_item()
-                                .is_some_and(|i| i.kind == key.0 && i.slug == key.1);
-                            if is_current {
-                                self.record_error(e.to_string());
+                        self.inbox_reload_pending = false;
+                        match result {
+                            Ok(snapshot) => self.apply_inbox_snapshot(snapshot),
+                            Err(e) => self.record_error(e.to_string()),
+                        }
+                        changed = true;
+                    }
+                    BgResult::SimilarPermanent {
+                        generation,
+                        key,
+                        result,
+                    } => {
+                        if generation != self.inbox_generation {
+                            continue;
+                        }
+                        self.similar_pending.remove(&key);
+                        match result {
+                            Ok(list) => {
+                                self.similar_cache.insert(key, list);
+                            }
+                            Err(e) => {
+                                let is_current = self
+                                    .current_item()
+                                    .is_some_and(|i| i.kind == key.0 && i.slug == key.1);
+                                if is_current {
+                                    self.record_error(e.to_string());
+                                }
                             }
                         }
+                        changed = true;
                     }
-                    changed = true;
-                }
-                BgResult::Write { note, result } => {
-                    self.finish_write(note, result);
-                    changed = true;
-                }
-                BgResult::ReviewNote {
-                    generation,
-                    slug,
-                    result,
-                } => {
-                    if generation != self.review_generation {
-                        continue;
+                    BgResult::Write { note, result } => {
+                        self.finish_write(note, result);
+                        changed = true;
                     }
-                    self.review_notes_pending.remove(&slug);
-                    match result {
-                        Ok(note) => {
-                            self.review_notes.insert(slug, note);
+                    BgResult::ReviewNote {
+                        generation,
+                        slug,
+                        result,
+                    } => {
+                        if generation != self.review_generation {
+                            continue;
                         }
-                        Err(e) => {
-                            let is_current = match self.current_proposal() {
-                                Some(Proposal::Link { from, to, .. }) => from == &slug || to == &slug,
-                                Some(Proposal::Hub { note, .. }) => note == &slug,
-                                None => false,
-                            };
-                            if is_current {
-                                self.record_error(e.to_string());
+                        self.review_notes_pending.remove(&slug);
+                        match result {
+                            Ok(note) => {
+                                self.review_notes.insert(slug, note);
+                            }
+                            Err(e) => {
+                                let is_current = match self.current_proposal() {
+                                    Some(Proposal::Link { from, to, .. }) => from == &slug || to == &slug,
+                                    Some(Proposal::Hub { note, .. }) => note == &slug,
+                                    None => false,
+                                };
+                                if is_current {
+                                    self.record_error(e.to_string());
+                                }
                             }
                         }
+                        changed = true;
                     }
-                    changed = true;
                 }
             }
         }
@@ -920,9 +995,7 @@ impl App {
     fn handle_review_action(&mut self, action: Action) {
         match action {
             Action::Quit | Action::Back => {
-                self.screen = Screen::Inbox;
-                self.show_help = false;
-                self.reload_inbox();
+                self.return_to_inbox();
                 return;
             }
             Action::Help => {
@@ -1378,10 +1451,8 @@ impl App {
     fn handle_failed_action(&mut self, action: Action) {
         match action {
             Action::Quit | Action::Back => {
-                self.screen = Screen::Inbox;
-                self.show_help = false;
                 self.confirm_discard = None;
-                self.reload_inbox();
+                self.return_to_inbox();
             }
             Action::Help => {
                 self.show_help = !self.show_help;
@@ -2956,5 +3027,141 @@ mod tests {
         assert!(app.review_note("a").is_some());
         assert!(app.review_note("b").is_some());
         assert!(app.review_note("c").is_some());
+    }
+
+    #[test]
+    fn returning_from_review_and_failed_reloads_inbox_in_background_and_keeps_cursor() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = review_store();
+        raw.defer_background = true;
+        raw.similar_permanent.insert(
+            (NoteKind::Fleeting, "20261118000001".into()),
+            vec![Near {
+                kind: NoteKind::Permanent,
+                slug: "p1".into(),
+                title: Some("近いノート".into()),
+                body: "本文".into(),
+                similarity: 0.9,
+            }],
+        );
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        store.borrow_mut().flush_background();
+        app.poll_background();
+
+        // 2 番目のノートに合わせておく
+        app.on_key(key('j'));
+        assert_eq!(app.current_item().unwrap().slug, "20261118000001");
+        assert_eq!(app.current_similar_permanent().len(), 1);
+
+        // review 画面へ移り、その間に inbox の先頭に古いノートが 1 件増え、proposals が空になった想定
+        app.on_key(key('r'));
+        {
+            let mut st = store.borrow_mut();
+            st.calls.clear();
+            st.inbox.push(item("20261110000001", "さらに古いメモ", 10));
+            st.proposals.clear();
+        }
+
+        // inbox に戻った直後は前の一覧と類似キャッシュをそのまま出し、同期の inbox は呼ばない
+        app.on_key(key('q'));
+        assert_eq!(app.screen(), Screen::Inbox);
+        assert_eq!(app.inbox().len(), 3);
+        assert_eq!(app.current_item().unwrap().slug, "20261118000001");
+        assert_eq!(app.current_similar_permanent().len(), 1);
+        assert!(app.has_pending_loads());
+        assert!(!store.borrow().calls.iter().any(|c| c == "inbox"));
+        assert!(store.borrow().calls.iter().any(|c| c == "inbox_reload"));
+
+        // 裏の結果が届くと一覧・件数が差し替わり、カーソルは同じノート (index 2) に合う
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert_eq!(app.inbox().len(), 4);
+        assert_eq!(app.review_count(), 0);
+        assert_eq!(app.cursor(), 2);
+        assert_eq!(app.current_item().unwrap().slug, "20261118000001");
+
+        // failed 画面から戻るときも非同期で、カーソル先のノートが消えていれば範囲内に収まる
+        app.on_key(key('G'));
+        assert_eq!(app.cursor(), 3);
+        app.on_key(key('f'));
+        {
+            let mut st = store.borrow_mut();
+            st.calls.clear();
+            st.inbox.retain(|i| i.slug != "20261119000001");
+        }
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.screen(), Screen::Inbox);
+        assert_eq!(app.inbox().len(), 4);
+        assert!(!store.borrow().calls.iter().any(|c| c == "inbox"));
+
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert_eq!(app.inbox().len(), 3);
+        assert_eq!(app.cursor(), 2);
+    }
+
+    #[test]
+    fn stale_inbox_reload_result_is_ignored() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = review_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        store.borrow_mut().flush_background();
+        app.poll_background();
+
+        // 1 回目の戻りで生成された結果を古い世代として退避する
+        app.on_key(key('r'));
+        store.borrow_mut().inbox = vec![item("20261117000001", "古い結果", 3)];
+        app.on_key(key('q'));
+        let stale = std::mem::take(&mut store.borrow_mut().pending_bg);
+
+        // 2 回目の戻り (新しい世代)
+        app.on_key(key('r'));
+        store.borrow_mut().inbox = vec![
+            item("20261117000001", "新しい結果1", 3),
+            item("20261118000001", "新しい結果2", 2),
+        ];
+        app.on_key(key('q'));
+
+        // 古い世代の結果を先に届けても無視される
+        store.borrow_mut().ready_bg.extend(stale);
+        assert!(!app.poll_background());
+        assert_eq!(app.inbox().len(), 3);
+        assert!(app.has_pending_loads());
+
+        // 新しい世代の結果が届くと反映される
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert_eq!(app.inbox().len(), 2);
+        assert_eq!(app.inbox()[0].body, "新しい結果1");
+    }
+
+    #[test]
+    fn failed_inbox_reload_keeps_previous_list_and_records_error() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = review_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        store.borrow_mut().flush_background();
+        app.poll_background();
+
+        app.on_key(key('r'));
+        store.borrow_mut().fail_with = Some(Error::Transient("reload boom".into()));
+        app.on_key(key('q'));
+
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert_eq!(app.inbox().len(), 3);
+        assert_eq!(app.message(), Some("reload boom"));
+        assert_eq!(app.message_kind(), Some(MessageKind::Error));
     }
 }

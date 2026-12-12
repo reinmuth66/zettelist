@@ -10,9 +10,22 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 
+/// バックグラウンドで読み直した inbox の一覧と件数。
+#[derive(Debug)]
+pub struct InboxSnapshot {
+    pub inbox: Vec<InboxItem>,
+    pub embeddings: HashMap<(NoteKind, String), Vec<f32>>,
+    pub review_count: usize,
+    pub failed_count: usize,
+}
+
 /// バックグラウンド取得の結果。
 #[derive(Debug)]
 pub enum BgResult {
+    InboxReload {
+        generation: u64,
+        result: Result<InboxSnapshot, Error>,
+    },
     SimilarPermanent {
         generation: u64,
         key: (NoteKind, String),
@@ -34,6 +47,8 @@ pub enum BgResult {
 pub trait Store {
     fn inbox(&mut self) -> Result<Vec<InboxItem>, Error>;
     fn inbox_embeddings(&mut self) -> Result<HashMap<(NoteKind, String), Vec<f32>>, Error>;
+    /// inbox の一覧・埋め込み・件数を裏で読み直す。結果は `poll_background` の `BgResult::InboxReload` で返る。
+    fn request_inbox_reload(&mut self, generation: u64);
     fn request_similar_permanent(
         &mut self,
         generation: u64,
@@ -64,6 +79,9 @@ pub trait Store {
 }
 
 enum BgRequest {
+    InboxReload {
+        generation: u64,
+    },
     SimilarPermanent {
         generation: u64,
         kind: NoteKind,
@@ -80,6 +98,7 @@ enum BgRequest {
 #[derive(Default)]
 struct WorkQueue {
     writes: VecDeque<NewNote>,
+    inbox_reload: Option<u64>,
     urgent_similar: Option<(u64, NoteKind, String, Option<Vec<f32>>)>,
     urgent_notes: VecDeque<(u64, String)>,
     prefetch: VecDeque<BgRequest>,
@@ -90,6 +109,9 @@ impl WorkQueue {
     fn pop(&mut self) -> Option<BgRequest> {
         if let Some(note) = self.writes.pop_front() {
             return Some(BgRequest::Write(note));
+        }
+        if let Some(generation) = self.inbox_reload.take() {
+            return Some(BgRequest::InboxReload { generation });
         }
         if let Some((generation, kind, slug, embedding)) = self.urgent_similar.take() {
             return Some(BgRequest::SimilarPermanent {
@@ -138,6 +160,21 @@ impl BgWorker {
                 }
             };
             let res = match req {
+                BgRequest::InboxReload { generation } => {
+                    let result = (|| -> Result<InboxSnapshot, Error> {
+                        let inbox = notes::inbox(&og)?;
+                        let embeddings = notes::inbox_embeddings(&og)?;
+                        let review_count = review::list_proposals(&og)?.len();
+                        let failed_count = Queue::open(&paths.state)?.failed()?.len();
+                        Ok(InboxSnapshot {
+                            inbox,
+                            embeddings,
+                            review_count,
+                            failed_count,
+                        })
+                    })();
+                    BgResult::InboxReload { generation, result }
+                }
                 BgRequest::SimilarPermanent {
                     generation,
                     kind,
@@ -174,6 +211,15 @@ impl BgWorker {
             rx,
             handle: Some(handle),
         }
+    }
+
+    fn request_inbox_reload(&self, generation: u64) {
+        let (lock, cvar) = &*self.queue;
+        let Ok(mut q) = lock.lock() else {
+            return;
+        };
+        q.inbox_reload = Some(generation);
+        cvar.notify_one();
     }
 
     fn request_similar_permanent(
@@ -275,6 +321,7 @@ impl Drop for BgWorker {
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
             // 読み出しは捨てる。書き込みは worker が済ませてから終わる (メモを失わないため)
+            q.inbox_reload = None;
             q.urgent_similar = None;
             q.urgent_notes.clear();
             q.prefetch.clear();
@@ -308,6 +355,10 @@ impl Store for CtxStore {
 
     fn inbox_embeddings(&mut self) -> Result<HashMap<(NoteKind, String), Vec<f32>>, Error> {
         notes::inbox_embeddings(&self.ctx.og)
+    }
+
+    fn request_inbox_reload(&mut self, generation: u64) {
+        self.bg.request_inbox_reload(generation);
     }
 
     fn request_similar_permanent(
@@ -484,6 +535,16 @@ impl Store for FakeStore {
         Ok(self.embeddings.clone())
     }
 
+    fn request_inbox_reload(&mut self, generation: u64) {
+        let result = self.check_err("inbox_reload").map(|()| InboxSnapshot {
+            inbox: self.inbox.clone(),
+            embeddings: self.embeddings.clone(),
+            review_count: self.proposals.len(),
+            failed_count: self.failed.len(),
+        });
+        self.push_bg(BgResult::InboxReload { generation, result });
+    }
+
     fn request_similar_permanent(
         &mut self,
         generation: u64,
@@ -650,6 +711,7 @@ impl Store for FakeStore {
 impl Store for std::rc::Rc<std::cell::RefCell<FakeStore>> {
     fn inbox(&mut self) -> Result<Vec<InboxItem>, Error> { self.borrow_mut().inbox() }
     fn inbox_embeddings(&mut self) -> Result<HashMap<(NoteKind, String), Vec<f32>>, Error> { self.borrow_mut().inbox_embeddings() }
+    fn request_inbox_reload(&mut self, generation: u64) { self.borrow_mut().request_inbox_reload(generation) }
     fn request_similar_permanent(
         &mut self,
         generation: u64,

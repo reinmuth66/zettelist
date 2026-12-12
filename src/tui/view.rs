@@ -31,10 +31,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Constraint::Min(0),
     ];
     if has_write {
-        constraints.push(Constraint::Length(4));
+        constraints.push(Constraint::Length(3));
     }
     if has_promote {
-        constraints.push(Constraint::Length(3));
+        constraints.push(Constraint::Length(2));
     }
     if has_confirm {
         constraints.push(Constraint::Length(1));
@@ -529,12 +529,13 @@ fn draw_write_form(frame: &mut Frame, app: &App, area: Rect) {
     let Some(form) = app.write_form() else {
         return;
     };
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let theme = &app.settings().theme;
-    let block = Block::bordered();
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    draw_horizontal_divider(frame, Rect::new(area.x, area.y, area.width, 1), None);
 
-    if inner.width == 0 || inner.height == 0 {
+    if area.height < 2 {
         return;
     }
 
@@ -545,70 +546,70 @@ fn draw_write_form(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(theme.dim)
         }
     };
+    let sep_style = Style::default().fg(theme.dim);
 
-    let label_w = 8u16;
-    let body_w = inner.width.saturating_sub(label_w);
+    let prefix_w = 9u16; // "note   │ " / "source │ "
+    let body_w = area.width.saturating_sub(prefix_w);
     let (body_text, body_col) = form.body.view(body_w);
     let body_line = Line::from(vec![
-        Span::styled("note    ", label_style(form.focus == WriteField::Body)),
+        Span::styled("note  ", label_style(form.focus == WriteField::Body)),
+        Span::styled(" │ ", sep_style),
         Span::raw(body_text),
     ]);
-    frame.render_widget(
-        Paragraph::new(body_line),
-        Rect::new(inner.x, inner.y, inner.width, 1),
-    );
+    let row1 = Rect::new(area.x, area.y + 1, area.width, 1);
+    frame.render_widget(Paragraph::new(body_line), row1);
     if form.focus == WriteField::Body {
-        let cx = (inner.x + label_w + body_col).min(inner.x + inner.width.saturating_sub(1));
-        frame.set_cursor_position((cx, inner.y));
+        let cx = (row1.x + prefix_w + body_col).min(row1.x + row1.width.saturating_sub(1));
+        frame.set_cursor_position((cx, row1.y));
     }
 
-    if inner.height < 2 {
+    if area.height < 3 {
         return;
     }
 
-    let row2 = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+    let row2 = Rect::new(area.x, area.y + 2, area.width, 1);
     if app.settings().locator {
         let cols = Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).split(row2);
         let src_area = cols[0];
         let loc_area = cols[1];
 
-        let src_w = src_area.width.saturating_sub(label_w + 1);
+        let src_w = src_area.width.saturating_sub(prefix_w + 1);
         render_source_field(frame, form, src_area, src_w, label_style(form.focus == WriteField::Source), theme.dim);
         if form.focus == WriteField::Source {
             let (_, src_col) = form.source.view(src_w);
-            let cx = (src_area.x + label_w + src_col).min(src_area.x + src_area.width.saturating_sub(1));
+            let cx = (src_area.x + prefix_w + src_col).min(src_area.x + src_area.width.saturating_sub(1));
             frame.set_cursor_position((cx, src_area.y));
         }
 
-        let loc_w = loc_area.width.saturating_sub(label_w);
-        let loc_spans = if form.locator.text().is_empty() {
-            let mut s = vec![Span::styled("locator ", label_style(form.focus == WriteField::Locator))];
+        let loc_prefix_w = 10u16; // "locator │ "
+        let loc_w = loc_area.width.saturating_sub(loc_prefix_w);
+        let mut loc_spans = vec![
+            Span::styled("locator", label_style(form.focus == WriteField::Locator)),
+            Span::styled(" │ ", sep_style),
+        ];
+        if form.locator.text().is_empty() {
             if let Some(hint) = form.locator_hint() {
-                s.push(Span::styled(
+                loc_spans.push(Span::styled(
                     truncate(hint, loc_w as usize),
                     Style::default().fg(theme.dim),
                 ));
             }
-            s
         } else {
             let (loc_text, _) = form.locator.view(loc_w);
-            vec![
-                Span::styled("locator ", label_style(form.focus == WriteField::Locator)),
-                Span::raw(loc_text),
-            ]
-        };
+            loc_spans.push(Span::raw(loc_text));
+        }
         frame.render_widget(Paragraph::new(Line::from(loc_spans)), loc_area);
         if form.focus == WriteField::Locator {
             let (_, loc_col) = form.locator.view(loc_w);
-            let cx = (loc_area.x + label_w + loc_col).min(loc_area.x + loc_area.width.saturating_sub(1));
+            let cx = (loc_area.x + loc_prefix_w + loc_col).min(loc_area.x + loc_area.width.saturating_sub(1));
             frame.set_cursor_position((cx, loc_area.y));
         }
     } else {
-        let src_w = row2.width.saturating_sub(label_w);
+        let src_w = row2.width.saturating_sub(prefix_w);
         render_source_field(frame, form, row2, src_w, label_style(form.focus == WriteField::Source), theme.dim);
         if form.focus == WriteField::Source {
             let (_, src_col) = form.source.view(src_w);
-            let cx = (row2.x + label_w + src_col).min(row2.x + row2.width.saturating_sub(1));
+            let cx = (row2.x + prefix_w + src_col).min(row2.x + row2.width.saturating_sub(1));
             frame.set_cursor_position((cx, row2.y));
         }
     }
@@ -624,7 +625,8 @@ fn render_source_field(
 ) {
     let (src_text, _) = form.source.view(field_w);
     let mut spans = vec![
-        Span::styled("source  ", label_style),
+        Span::styled("source", label_style),
+        Span::styled(" │ ", Style::default().fg(dim_color)),
         Span::raw(src_text.clone()),
     ];
     if let Some(rest) = form.source_suggestion() {
@@ -643,32 +645,33 @@ fn draw_promote_title(frame: &mut Frame, app: &App, area: Rect) {
     let Some(input) = app.promote_title() else {
         return;
     };
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let theme = &app.settings().theme;
-    let block = Block::bordered();
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    draw_horizontal_divider(frame, Rect::new(area.x, area.y, area.width, 1), None);
 
-    if inner.width == 0 || inner.height == 0 {
+    if area.height < 2 {
         return;
     }
 
-    let label = "title ";
-    let label_w = label.width() as u16;
-    let field_w = inner.width.saturating_sub(label_w);
+    let label = "title";
+    let sep = " │ ";
+    let prefix_w = (label.width() + sep.width()) as u16;
+    let field_w = area.width.saturating_sub(prefix_w);
     let (text, col) = input.view(field_w);
     let line = Line::from(vec![
         Span::styled(
             label,
             Style::default().fg(theme.cursor).add_modifier(Modifier::BOLD),
         ),
+        Span::styled(sep, Style::default().fg(theme.dim)),
         Span::raw(text),
     ]);
-    frame.render_widget(
-        Paragraph::new(line),
-        Rect::new(inner.x, inner.y, inner.width, 1),
-    );
-    let cx = (inner.x + label_w + col).min(inner.x + inner.width.saturating_sub(1));
-    frame.set_cursor_position((cx, inner.y));
+    let row = Rect::new(area.x, area.y + 1, area.width, 1);
+    frame.render_widget(Paragraph::new(line), row);
+    let cx = (row.x + prefix_w + col).min(row.x + row.width.saturating_sub(1));
+    frame.set_cursor_position((cx, row.y));
 }
 
 fn draw_failed(frame: &mut Frame, app: &App, area: Rect) {
@@ -1474,5 +1477,104 @@ mod tests {
         assert_eq!(divider.chars().count(), 80, "{empty_review}");
         assert!(!divider.contains('┬'), "{divider}");
         assert!(divider.chars().all(|c| c == '─'), "{divider}");
+    }
+
+    #[test]
+    fn write_form_uses_top_divider_and_bar_separators_with_cursor_at_input_start() {
+        let mut app = App::new(Box::new(three_store()), settings());
+        app.on_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+
+        let screen = render(&app, 60, 12);
+        for ch in ['┌', '┐', '└', '┘'] {
+            assert!(!screen.contains(ch), "unexpected border char {ch}:\n{screen}");
+        }
+        let lines: Vec<&str> = screen.lines().collect();
+        // 下 3 行が書く欄: 横線 + note + source
+        let top = lines[9];
+        let note_row = lines[10];
+        let src_row = lines[11];
+        assert_eq!(top.chars().count(), 60, "{screen}");
+        assert!(top.chars().all(|c| c == '─'), "{top}");
+        assert!(note_row.starts_with("note   │ "), "{note_row}");
+        assert!(src_row.starts_with("source │ "), "{src_row}");
+
+        // カーソルは note 行の入力先頭 (x = "note   │ ".width() = 9, y = 10)
+        let pos = terminal.get_cursor_position().unwrap();
+        assert_eq!((pos.x, pos.y), (9, 10));
+
+        // フォーカス見出しと │ の色を確認
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(0, 10)].fg, settings().theme.cursor);
+        assert!(buf[(0, 10)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(7, 10)].symbol(), "│");
+        assert_eq!(buf[(7, 10)].fg, settings().theme.dim);
+        assert_eq!(buf[(0, 11)].fg, settings().theme.dim);
+        assert!(!buf[(0, 11)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(7, 11)].symbol(), "│");
+        assert_eq!(buf[(7, 11)].fg, settings().theme.dim);
+
+        // Tab で source に移るとカーソルが source 行の入力先頭 (x = 9, y = 11) になる
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        assert_eq!((pos.x, pos.y), (9, 11));
+    }
+
+    #[test]
+    fn write_form_with_locator_uses_bar_separator_and_positions_cursor() {
+        let mut s = settings();
+        s.locator = true;
+        let mut app = App::new(Box::new(three_store()), s);
+        app.on_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for c in "978-4-00-000000-0".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+
+        let screen = render(&app, 100, 12);
+        let lines: Vec<&str> = screen.lines().collect();
+        let src_loc_row = lines[11];
+        assert!(src_loc_row.starts_with("source │ 978-4-00-000000-0"), "{src_loc_row}");
+        assert!(src_loc_row.contains("locator │ p.42"), "{src_loc_row}");
+
+        // 幅 100 の 60%/40% 分割で locator 欄の左端は x=60、"locator │ " は幅 10 なのでカーソルは x=70
+        let pos = terminal.get_cursor_position().unwrap();
+        assert_eq!((pos.x, pos.y), (70, 11));
+    }
+
+    #[test]
+    fn promote_title_uses_top_divider_and_bar_separator_with_cursor_at_input_start() {
+        let mut app = App::new(Box::new(three_store()), settings());
+        app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+
+        let screen = render(&app, 60, 12);
+        for ch in ['┌', '┐', '└', '┘'] {
+            assert!(!screen.contains(ch), "unexpected border char {ch}:\n{screen}");
+        }
+        let lines: Vec<&str> = screen.lines().collect();
+        // 下 2 行が題の欄: 横線 + title
+        let top = lines[10];
+        let title_row = lines[11];
+        assert_eq!(top.chars().count(), 60, "{screen}");
+        assert!(top.chars().all(|c| c == '─'), "{top}");
+        assert!(title_row.starts_with("title │ "), "{title_row}");
+
+        // カーソルは title 行の入力先頭 (x = "title │ ".width() = 8, y = 11)
+        let pos = terminal.get_cursor_position().unwrap();
+        assert_eq!((pos.x, pos.y), (8, 11));
     }
 }
