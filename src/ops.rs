@@ -122,21 +122,45 @@ fn kind_type(kind: NoteKind) -> &'static str {
     }
 }
 
-fn permanent_near(ctx: &Ctx, kind: NoteKind, slug: &str, embedding: &[f32]) -> Result<Vec<Near>, Error> {
-    let min = ctx.config.link.inbox_similarity;
+/// 取得済みの埋め込みを使って、似ている Permanent を上位 3 件まで返す。
+pub fn similar_permanent_for_embedding(
+    og: &Omnigraph,
+    min_similarity: f32,
+    kind: NoteKind,
+    slug: &str,
+    embedding: &[f32],
+) -> Result<Vec<Near>, Error> {
     // 自分が上位に入りうるので、1 件多く引いてから自分を除く
-    let mut near = nearest(&ctx.og, "main", &[NoteKind::Permanent], embedding, SIMILAR_PERMANENT + 1, min)?;
+    let mut near = nearest(og, "main", &[NoteKind::Permanent], embedding, SIMILAR_PERMANENT + 1, min_similarity)?;
     near.retain(|n| !(n.kind == kind && n.slug == slug));
     near.truncate(SIMILAR_PERMANENT);
     Ok(near)
 }
 
+fn permanent_near(ctx: &Ctx, kind: NoteKind, slug: &str, embedding: &[f32]) -> Result<Vec<Near>, Error> {
+    similar_permanent_for_embedding(&ctx.og, ctx.config.link.inbox_similarity, kind, slug, embedding)
+}
+
 /// 指定したノートに似ている Permanent を上位 3 件まで返す。埋め込みがまだなら空。
 pub fn similar_permanent(ctx: &Ctx, kind: NoteKind, slug: &str) -> Result<Vec<Near>, Error> {
-    let Some(v) = get_embedding(&ctx.og, kind, slug)? else {
-        return Ok(Vec::new());
-    };
-    permanent_near(ctx, kind, slug, &v)
+    similar_permanent_in(&ctx.og, ctx.config.link.inbox_similarity, kind, slug, None)
+}
+
+/// 埋め込みを渡せばそれを使い、`None` なら Omnigraph から読む。どちらもなければ空。
+pub fn similar_permanent_in(
+    og: &Omnigraph,
+    min_similarity: f32,
+    kind: NoteKind,
+    slug: &str,
+    embedding: Option<&[f32]>,
+) -> Result<Vec<Near>, Error> {
+    match embedding {
+        Some(v) => similar_permanent_for_embedding(og, min_similarity, kind, slug, v),
+        None => match get_embedding(og, kind, slug)? {
+            Some(v) => similar_permanent_for_embedding(og, min_similarity, kind, slug, &v),
+            None => Ok(Vec::new()),
+        },
+    }
 }
 
 /// そのノートに近い inbox と Permanent を返す。埋め込みがまだならどちらも空。

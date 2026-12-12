@@ -7,7 +7,7 @@ use crate::source_ref::{kind_hint, source_url};
 use crate::tui::draft;
 use crate::tui::input::LineInput;
 use crate::tui::keys::{Action, Keymap, Resolved, Screen};
-use crate::tui::store::Store;
+use crate::tui::store::{BgResult, Store};
 use crate::tui::theme::Theme;
 use chrono::{DateTime, Local, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -134,6 +134,8 @@ pub struct App {
     inbox: Vec<InboxItem>,
     embeddings: HashMap<(NoteKind, String), Vec<f32>>,
     similar_cache: HashMap<(NoteKind, String), Vec<Near>>,
+    similar_pending: HashSet<(NoteKind, String)>,
+    inbox_generation: u64,
     selected: HashSet<(NoteKind, String)>,
     cursor: usize,
     detail_scroll: Cell<u16>,
@@ -150,6 +152,8 @@ pub struct App {
     review_decisions: BTreeMap<String, Decision>,
     review_cursor: usize,
     review_notes: HashMap<String, Note>,
+    review_notes_pending: HashSet<String>,
+    review_generation: u64,
     hubs: Vec<HubSummary>,
     review_undo: Vec<ReviewEdit>,
     review_redo: Vec<ReviewEdit>,
@@ -171,6 +175,8 @@ impl App {
             inbox: Vec::new(),
             embeddings: HashMap::new(),
             similar_cache: HashMap::new(),
+            similar_pending: HashSet::new(),
+            inbox_generation: 0,
             selected: HashSet::new(),
             cursor: 0,
             detail_scroll: Cell::new(0),
@@ -187,6 +193,8 @@ impl App {
             review_decisions: BTreeMap::new(),
             review_cursor: 0,
             review_notes: HashMap::new(),
+            review_notes_pending: HashSet::new(),
+            review_generation: 0,
             hubs: Vec::new(),
             review_undo: Vec::new(),
             review_redo: Vec::new(),
@@ -223,7 +231,10 @@ impl App {
     }
 
     pub fn reload_inbox(&mut self) {
+        self.inbox_generation = self.inbox_generation.wrapping_add(1);
         self.similar_cache.clear();
+        self.similar_pending.clear();
+        self.store.clear_pending_similar();
         self.embeddings.clear();
         self.detail_scroll.set(0);
 
@@ -264,6 +275,8 @@ impl App {
         }
 
         self.ensure_similar_permanent();
+        self.prefetch_similar_permanent();
+        self.poll_background();
     }
 
     fn ensure_similar_permanent(&mut self) {
@@ -274,12 +287,115 @@ impl App {
         if self.similar_cache.contains_key(&key) {
             return;
         }
-        match self.store.similar_permanent(item.kind, &item.slug) {
-            Ok(list) => {
-                self.similar_cache.insert(key, list);
-            }
-            Err(e) => self.record_error(e.to_string()),
+        let embedding = self.embeddings.get(&key).cloned();
+        self.similar_pending.insert(key.clone());
+        self.store.request_similar_permanent(
+            self.inbox_generation,
+            item.kind,
+            &item.slug,
+            embedding,
+            true,
+        );
+        self.poll_background();
+    }
+
+    fn prefetch_similar_permanent(&mut self) {
+        let len = self.inbox.len();
+        if len <= 1 {
+            return;
         }
+        let mut order = Vec::with_capacity(len - 1);
+        for dist in 1..len {
+            if self.cursor + dist < len {
+                order.push(self.cursor + dist);
+            }
+            if let Some(prev) = self.cursor.checked_sub(dist) {
+                order.push(prev);
+            }
+        }
+        for idx in order {
+            let kind = self.inbox[idx].kind;
+            let slug = self.inbox[idx].slug.clone();
+            let key = (kind, slug.clone());
+            if self.similar_cache.contains_key(&key) || self.similar_pending.contains(&key) {
+                continue;
+            }
+            let embedding = self.embeddings.get(&key).cloned();
+            self.similar_pending.insert(key);
+            self.store
+                .request_similar_permanent(self.inbox_generation, kind, &slug, embedding, false);
+        }
+    }
+
+    pub fn has_pending_loads(&self) -> bool {
+        !self.similar_pending.is_empty() || !self.review_notes_pending.is_empty()
+    }
+
+    pub fn is_similar_permanent_loading(&self) -> bool {
+        let Some(item) = self.current_item() else {
+            return false;
+        };
+        let key = (item.kind, item.slug.clone());
+        !self.similar_cache.contains_key(&key) && self.similar_pending.contains(&key)
+    }
+
+    pub fn poll_background(&mut self) -> bool {
+        let mut changed = false;
+        for ev in self.store.poll_background() {
+            match ev {
+                BgResult::SimilarPermanent {
+                    generation,
+                    key,
+                    result,
+                } => {
+                    if generation != self.inbox_generation {
+                        continue;
+                    }
+                    self.similar_pending.remove(&key);
+                    match result {
+                        Ok(list) => {
+                            self.similar_cache.insert(key, list);
+                        }
+                        Err(e) => {
+                            let is_current = self
+                                .current_item()
+                                .is_some_and(|i| i.kind == key.0 && i.slug == key.1);
+                            if is_current {
+                                self.record_error(e.to_string());
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+                BgResult::ReviewNote {
+                    generation,
+                    slug,
+                    result,
+                } => {
+                    if generation != self.review_generation {
+                        continue;
+                    }
+                    self.review_notes_pending.remove(&slug);
+                    match result {
+                        Ok(note) => {
+                            self.review_notes.insert(slug, note);
+                        }
+                        Err(e) => {
+                            let is_current = match self.current_proposal() {
+                                Some(Proposal::Link { from, to, .. }) => from == &slug || to == &slug,
+                                Some(Proposal::Hub { note, .. }) => note == &slug,
+                                None => false,
+                            };
+                            if is_current {
+                                self.record_error(e.to_string());
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Effect> {
@@ -649,6 +765,9 @@ impl App {
     }
 
     pub fn reload_review(&mut self) {
+        self.review_generation = self.review_generation.wrapping_add(1);
+        self.review_notes_pending.clear();
+        self.store.clear_pending_review_notes();
         self.detail_scroll.set(0);
         match self.store.proposals() {
             Ok((props, state)) => {
@@ -673,6 +792,8 @@ impl App {
             Err(e) => self.record_error(e.to_string()),
         }
         self.ensure_review_notes();
+        self.prefetch_review_notes();
+        self.poll_background();
     }
 
     fn ensure_review_notes(&mut self) {
@@ -681,25 +802,57 @@ impl App {
         };
         match prop {
             Proposal::Link { from, to, .. } => {
-                self.ensure_note(&from);
-                self.ensure_note(&to);
+                self.request_review_note(&to, true);
+                self.request_review_note(&from, true);
             }
             Proposal::Hub { note, .. } => {
-                self.ensure_note(&note);
+                self.request_review_note(&note, true);
             }
+        }
+        self.poll_background();
+    }
+
+    fn prefetch_review_notes(&mut self) {
+        let len = self.proposals.len();
+        if len <= 1 {
+            return;
+        }
+        let mut order = Vec::with_capacity(len - 1);
+        for dist in 1..len {
+            if self.review_cursor + dist < len {
+                order.push(self.review_cursor + dist);
+            }
+            if let Some(prev) = self.review_cursor.checked_sub(dist) {
+                order.push(prev);
+            }
+        }
+        let mut slugs = Vec::new();
+        for idx in order {
+            match &self.proposals[idx] {
+                Proposal::Link { from, to, .. } => {
+                    slugs.push(from.clone());
+                    slugs.push(to.clone());
+                }
+                Proposal::Hub { note, .. } => {
+                    slugs.push(note.clone());
+                }
+            }
+        }
+        for slug in slugs {
+            self.request_review_note(&slug, false);
         }
     }
 
-    fn ensure_note(&mut self, slug: &str) {
+    fn request_review_note(&mut self, slug: &str, urgent: bool) {
         if self.review_notes.contains_key(slug) {
             return;
         }
-        match self.store.note(slug) {
-            Ok(note) => {
-                self.review_notes.insert(slug.to_string(), note);
-            }
-            Err(e) => self.record_error(e.to_string()),
+        if !urgent && self.review_notes_pending.contains(slug) {
+            return;
         }
+        self.review_notes_pending.insert(slug.to_string());
+        self.store
+            .request_review_note(self.review_generation, slug, urgent);
     }
 
     fn handle_review_action(&mut self, action: Action) {
@@ -2448,5 +2601,126 @@ mod tests {
         store.borrow_mut().fail_with = None;
         app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
         assert!(matches!(app.current_decision(), Some(Decision::Adopt { .. })));
+    }
+
+    #[test]
+    fn similar_permanent_requests_without_snapshot_embedding() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // reload 時点で埋め込みがなくても、空をキャッシュせずバックグラウンドへ頼む
+        let mut raw = three_store();
+        raw.defer_background = true;
+        raw.similar_permanent.insert(
+            (NoteKind::Fleeting, "20261117000001".into()),
+            vec![Near {
+                kind: NoteKind::Permanent,
+                slug: "p1".into(),
+                title: Some("近いノート".into()),
+                body: "本文".into(),
+                similarity: 0.9,
+            }],
+        );
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        assert!(app.has_pending_loads());
+        assert!(app.is_similar_permanent_loading());
+        assert!(store.borrow().calls.iter().any(|c| c == "similar_permanent"));
+
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert!(!app.is_similar_permanent_loading());
+        assert_eq!(app.current_similar_permanent()[0].slug, "p1");
+    }
+
+    #[test]
+    fn similar_permanent_loads_asynchronously_and_caches() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = three_store();
+        raw.defer_background = true;
+        raw.embeddings.insert((NoteKind::Fleeting, "20261117000001".into()), vec![1.0, 0.0]);
+        raw.embeddings.insert((NoteKind::Fleeting, "20261118000001".into()), vec![0.0, 1.0]);
+        raw.similar_permanent.insert(
+            (NoteKind::Fleeting, "20261118000001".into()),
+            vec![Near {
+                kind: NoteKind::Permanent,
+                slug: "p1".into(),
+                title: Some("近いノート".into()),
+                body: "本文".into(),
+                similarity: 0.88,
+            }],
+        );
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+
+        // 起動直後はバックグラウンド取得中
+        assert!(app.has_pending_loads());
+        assert!(app.is_similar_permanent_loading());
+
+        // 未取得のノートへカーソル移動してもブロックしない
+        app.on_key(key('j'));
+        assert_eq!(app.cursor(), 1);
+        assert!(app.is_similar_permanent_loading());
+        assert!(app.current_similar_permanent().is_empty());
+
+        // バックグラウンド完了後に反映される
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert!(!app.has_pending_loads());
+        assert!(!app.is_similar_permanent_loading());
+        assert_eq!(app.current_similar_permanent().len(), 1);
+        assert_eq!(app.current_similar_permanent()[0].slug, "p1");
+
+        // 一度キャッシュしたノートに戻っても再リクエストしない
+        store.borrow_mut().calls.clear();
+        app.on_key(key('k'));
+        app.on_key(key('j'));
+        assert!(!store.borrow().calls.iter().any(|c| c == "similar_permanent"));
+    }
+
+    #[test]
+    fn stale_background_result_after_reload_is_ignored() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = three_store();
+        raw.defer_background = true;
+        raw.embeddings.insert((NoteKind::Fleeting, "20261117000001".into()), vec![1.0, 0.0]);
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+
+        // 1回目の結果を古い世代として保持しておき、reload_inbox を走らせる
+        let stale = std::mem::take(&mut store.borrow_mut().pending_bg);
+        app.reload_inbox();
+        store.borrow_mut().ready_bg.extend(stale);
+
+        // 古い世代の結果は無視される
+        assert!(!app.poll_background());
+        assert!(app.is_similar_permanent_loading());
+    }
+
+    #[test]
+    fn review_notes_load_asynchronously_and_prefetch() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = review_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+
+        app.on_key(key('r'));
+        assert!(app.has_pending_loads());
+        assert!(app.review_note("a").is_none());
+
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert!(!app.has_pending_loads());
+        // 現在の提案 (a, b) だけでなく次の提案の c も先読みされている
+        assert!(app.review_note("a").is_some());
+        assert!(app.review_note("b").is_some());
+        assert!(app.review_note("c").is_some());
     }
 }

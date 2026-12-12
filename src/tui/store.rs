@@ -1,22 +1,50 @@
 use crate::error::Error;
 use crate::notes::{self, InboxItem, Near, NewNote, Note, NoteKind, SourceSummary};
+use crate::omnigraph::Omnigraph;
 use crate::ops::{self, Done, WriteOutcome};
 use crate::queue::Entry;
 use crate::review::{self, Decision, HubSummary, Proposal, Rehubbed, ReviewState, Summary};
 use crate::Ctx;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread;
+
+/// バックグラウンド取得の結果。
+#[derive(Debug)]
+pub enum BgResult {
+    SimilarPermanent {
+        generation: u64,
+        key: (NoteKind, String),
+        result: Result<Vec<Near>, Error>,
+    },
+    ReviewNote {
+        generation: u64,
+        slug: String,
+        result: Result<Note, Error>,
+    },
+}
 
 /// TUI と裏のデータ (Omnigraph、waiting queue、review.json) の境界。
 pub trait Store {
     fn inbox(&mut self) -> Result<Vec<InboxItem>, Error>;
     fn inbox_embeddings(&mut self) -> Result<HashMap<(NoteKind, String), Vec<f32>>, Error>;
-    fn similar_permanent(&mut self, kind: NoteKind, slug: &str) -> Result<Vec<Near>, Error>;
+    fn request_similar_permanent(
+        &mut self,
+        generation: u64,
+        kind: NoteKind,
+        slug: &str,
+        embedding: Option<Vec<f32>>,
+        urgent: bool,
+    );
+    fn clear_pending_similar(&mut self);
     fn sources(&mut self) -> Result<Vec<SourceSummary>, Error>;
     fn write(&mut self, note: NewNote) -> Result<Done<WriteOutcome>, Error>;
     fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error>;
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error>;
     fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error>;
-    fn note(&mut self, slug: &str) -> Result<Note, Error>;
+    fn request_review_note(&mut self, generation: u64, slug: &str, urgent: bool);
+    fn clear_pending_review_notes(&mut self);
+    fn poll_background(&mut self) -> Vec<BgResult>;
     fn hubs(&mut self) -> Result<Vec<HubSummary>, Error>;
     fn decide(&mut self, key: &str, decision: Option<Decision>) -> Result<(), Error>;
     fn rehub(&mut self, key: &str, hub: &str) -> Result<Rehubbed, Error>;
@@ -28,82 +56,335 @@ pub trait Store {
     fn discard(&mut self, id: &str) -> Result<(), Error>;
 }
 
+enum BgRequest {
+    SimilarPermanent {
+        generation: u64,
+        kind: NoteKind,
+        slug: String,
+        embedding: Option<Vec<f32>>,
+    },
+    ReviewNote {
+        generation: u64,
+        slug: String,
+    },
+}
+
+#[derive(Default)]
+struct WorkQueue {
+    urgent_similar: Option<(u64, NoteKind, String, Option<Vec<f32>>)>,
+    urgent_notes: VecDeque<(u64, String)>,
+    prefetch: VecDeque<BgRequest>,
+    closed: bool,
+}
+
+impl WorkQueue {
+    fn pop(&mut self) -> Option<BgRequest> {
+        if let Some((generation, kind, slug, embedding)) = self.urgent_similar.take() {
+            return Some(BgRequest::SimilarPermanent {
+                generation,
+                kind,
+                slug,
+                embedding,
+            });
+        }
+        if let Some((generation, slug)) = self.urgent_notes.pop_front() {
+            return Some(BgRequest::ReviewNote { generation, slug });
+        }
+        self.prefetch.pop_front()
+    }
+}
+
+struct BgWorker {
+    queue: Arc<(Mutex<WorkQueue>, Condvar)>,
+    rx: mpsc::Receiver<BgResult>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl BgWorker {
+    fn spawn(og: Omnigraph, min_similarity: f32) -> Self {
+        let queue = Arc::new((Mutex::new(WorkQueue::default()), Condvar::new()));
+        let worker_queue = Arc::clone(&queue);
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || loop {
+            let req = {
+                let (lock, cvar) = &*worker_queue;
+                let mut q = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                loop {
+                    if let Some(req) = q.pop() {
+                        break req;
+                    }
+                    if q.closed {
+                        return;
+                    }
+                    q = match cvar.wait(q) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+            };
+            let res = match req {
+                BgRequest::SimilarPermanent {
+                    generation,
+                    kind,
+                    slug,
+                    embedding,
+                } => {
+                    let result = ops::similar_permanent_in(&og, min_similarity, kind, &slug, embedding.as_deref());
+                    BgResult::SimilarPermanent {
+                        generation,
+                        key: (kind, slug),
+                        result,
+                    }
+                }
+                BgRequest::ReviewNote { generation, slug } => {
+                    let result = notes::show_permanent(&og, &slug);
+                    BgResult::ReviewNote {
+                        generation,
+                        slug,
+                        result,
+                    }
+                }
+            };
+            if tx.send(res).is_err() {
+                return;
+            }
+        });
+        Self {
+            queue,
+            rx,
+            handle: Some(handle),
+        }
+    }
+
+    fn request_similar_permanent(
+        &self,
+        generation: u64,
+        kind: NoteKind,
+        slug: String,
+        embedding: Option<Vec<f32>>,
+        urgent: bool,
+    ) {
+        let (lock, cvar) = &*self.queue;
+        let Ok(mut q) = lock.lock() else {
+            return;
+        };
+        q.prefetch.retain(|r| {
+            !matches!(r, BgRequest::SimilarPermanent { kind: k, slug: s, .. } if *k == kind && *s == slug)
+        });
+        if urgent {
+            let prev = q.urgent_similar.replace((generation, kind, slug, embedding));
+            if let Some((pg, pk, ps, pe)) = prev {
+                let is_same = q
+                    .urgent_similar
+                    .as_ref()
+                    .is_some_and(|(_, k, s, _)| *k == pk && *s == ps);
+                if !is_same {
+                    q.prefetch.push_front(BgRequest::SimilarPermanent {
+                        generation: pg,
+                        kind: pk,
+                        slug: ps,
+                        embedding: pe,
+                    });
+                }
+            }
+        } else if !q
+            .urgent_similar
+            .as_ref()
+            .is_some_and(|(_, k, s, _)| *k == kind && *s == slug)
+        {
+            q.prefetch.push_back(BgRequest::SimilarPermanent {
+                generation,
+                kind,
+                slug,
+                embedding,
+            });
+        }
+        cvar.notify_one();
+    }
+
+    fn request_review_note(&self, generation: u64, slug: String, urgent: bool) {
+        let (lock, cvar) = &*self.queue;
+        let Ok(mut q) = lock.lock() else {
+            return;
+        };
+        q.prefetch
+            .retain(|r| !matches!(r, BgRequest::ReviewNote { slug: s, .. } if *s == slug));
+        if urgent {
+            q.urgent_notes.retain(|(_, s)| *s != slug);
+            q.urgent_notes.push_front((generation, slug));
+        } else if !q.urgent_notes.iter().any(|(_, s)| *s == slug) {
+            q.prefetch.push_back(BgRequest::ReviewNote { generation, slug });
+        }
+        cvar.notify_one();
+    }
+
+    fn clear_pending_similar(&self) {
+        let (lock, _) = &*self.queue;
+        let Ok(mut q) = lock.lock() else {
+            return;
+        };
+        q.urgent_similar = None;
+        q.prefetch
+            .retain(|r| !matches!(r, BgRequest::SimilarPermanent { .. }));
+    }
+
+    fn clear_pending_review_notes(&self) {
+        let (lock, _) = &*self.queue;
+        let Ok(mut q) = lock.lock() else {
+            return;
+        };
+        q.urgent_notes.clear();
+        q.prefetch.retain(|r| !matches!(r, BgRequest::ReviewNote { .. }));
+    }
+
+    fn poll(&self) -> Vec<BgResult> {
+        self.rx.try_iter().collect()
+    }
+}
+
+impl Drop for BgWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            q.urgent_similar = None;
+            q.urgent_notes.clear();
+            q.prefetch.clear();
+            q.closed = true;
+            cvar.notify_all();
+        }
+        // 途中の 1 件が終わるのを待つ。og.query の一時ファイルを残さないため。
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// 実環境向けの `Store`。`Ctx` を通して Omnigraph と待ち行列へつなぐ。
-pub struct CtxStore(pub Ctx);
+pub struct CtxStore {
+    ctx: Ctx,
+    bg: BgWorker,
+}
+
+impl CtxStore {
+    pub fn new(ctx: Ctx) -> Self {
+        let bg = BgWorker::spawn(ctx.og.clone(), ctx.config.link.inbox_similarity);
+        Self { ctx, bg }
+    }
+}
 
 impl Store for CtxStore {
     fn inbox(&mut self) -> Result<Vec<InboxItem>, Error> {
-        notes::inbox(&self.0.og)
+        notes::inbox(&self.ctx.og)
     }
 
     fn inbox_embeddings(&mut self) -> Result<HashMap<(NoteKind, String), Vec<f32>>, Error> {
-        notes::inbox_embeddings(&self.0.og)
+        notes::inbox_embeddings(&self.ctx.og)
     }
 
-    fn similar_permanent(&mut self, kind: NoteKind, slug: &str) -> Result<Vec<Near>, Error> {
-        ops::similar_permanent(&self.0, kind, slug)
+    fn request_similar_permanent(
+        &mut self,
+        generation: u64,
+        kind: NoteKind,
+        slug: &str,
+        embedding: Option<Vec<f32>>,
+        urgent: bool,
+    ) {
+        self.bg
+            .request_similar_permanent(generation, kind, slug.to_string(), embedding, urgent);
+    }
+
+    fn clear_pending_similar(&mut self) {
+        self.bg.clear_pending_similar();
     }
 
     fn sources(&mut self) -> Result<Vec<SourceSummary>, Error> {
-        notes::sources(&self.0.og)
+        notes::sources(&self.ctx.og)
     }
 
     fn write(&mut self, note: NewNote) -> Result<Done<WriteOutcome>, Error> {
-        ops::write(&self.0, note)
+        ops::write(&self.ctx, note)
     }
 
     fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> {
-        ops::promote(&self.0, from, title, body)
+        ops::promote(&self.ctx, from, title, body)
     }
 
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error> {
-        notes::delete_notes(&self.0.og, notes)
+        notes::delete_notes(&self.ctx.og, notes)
     }
 
     fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error> {
-        let props = review::list_proposals(&self.0.og)?;
-        let state = ReviewState::load(&self.0.paths.review_json())?;
+        let props = review::list_proposals(&self.ctx.og)?;
+        let state = ReviewState::load(&self.ctx.paths.review_json())?;
         Ok((props, state))
     }
 
-    fn note(&mut self, slug: &str) -> Result<Note, Error> {
-        notes::show_note(&self.0.og, slug)
+    fn request_review_note(&mut self, generation: u64, slug: &str, urgent: bool) {
+        self.bg.request_review_note(generation, slug.to_string(), urgent);
+    }
+
+    fn clear_pending_review_notes(&mut self) {
+        self.bg.clear_pending_review_notes();
+    }
+
+    fn poll_background(&mut self) -> Vec<BgResult> {
+        self.bg.poll()
     }
 
     fn hubs(&mut self) -> Result<Vec<HubSummary>, Error> {
-        review::hubs(&self.0.og)
+        review::hubs(&self.ctx.og)
     }
 
     fn decide(&mut self, key: &str, decision: Option<Decision>) -> Result<(), Error> {
-        review::decide(&self.0.og, &self.0.paths.review_json(), &self.0.paths.review_lock(), key, decision)
+        review::decide(
+            &self.ctx.og,
+            &self.ctx.paths.review_json(),
+            &self.ctx.paths.review_lock(),
+            key,
+            decision,
+        )
     }
 
     fn rehub(&mut self, key: &str, hub: &str) -> Result<Rehubbed, Error> {
-        review::rehub(&self.0.og, &self.0.paths.review_json(), &self.0.paths.review_lock(), key, hub)
+        review::rehub(
+            &self.ctx.og,
+            &self.ctx.paths.review_json(),
+            &self.ctx.paths.review_lock(),
+            key,
+            hub,
+        )
     }
 
     fn unrehub(&mut self, r: &Rehubbed) -> Result<(), Error> {
-        review::unrehub(&self.0.og, &self.0.paths.review_json(), &self.0.paths.review_lock(), r)
+        review::unrehub(
+            &self.ctx.og,
+            &self.ctx.paths.review_json(),
+            &self.ctx.paths.review_lock(),
+            r,
+        )
     }
 
     fn merge(&mut self) -> Result<Done<Summary>, Error> {
-        ops::merge(&self.0)
+        ops::merge(&self.ctx)
     }
 
     fn failed(&mut self) -> Result<Vec<Entry>, Error> {
-        self.0.queue.failed()
+        self.ctx.queue.failed()
     }
 
     fn retry(&mut self, id: &str) -> Result<Done<()>, Error> {
-        ops::retry(&self.0, id)
+        ops::retry(&self.ctx, id)
     }
 
     fn retry_all(&mut self) -> Result<Done<usize>, Error> {
-        ops::retry_all(&self.0)
+        ops::retry_all(&self.ctx)
     }
 
     fn discard(&mut self, id: &str) -> Result<(), Error> {
-        self.0.queue.discard_failed(id)
+        self.ctx.queue.discard_failed(id)
     }
 }
 
@@ -133,10 +414,25 @@ pub struct FakeStore {
     pub deleted: Vec<Vec<(NoteKind, String)>>,
     pub write_result: Option<Result<Done<WriteOutcome>, Error>>,
     pub fail_with: Option<Error>,
+    pub defer_background: bool,
+    pub pending_bg: Vec<BgResult>,
+    pub ready_bg: Vec<BgResult>,
 }
 
 #[cfg(test)]
 impl FakeStore {
+    pub fn flush_background(&mut self) {
+        self.ready_bg.append(&mut self.pending_bg);
+    }
+
+    fn push_bg(&mut self, ev: BgResult) {
+        if self.defer_background {
+            self.pending_bg.push(ev);
+        } else {
+            self.ready_bg.push(ev);
+        }
+    }
+
     fn check_err(&mut self, name: &str) -> Result<(), Error> {
         self.calls.push(name.to_string());
         if let Some(ref e) = self.fail_with {
@@ -162,9 +458,27 @@ impl Store for FakeStore {
         Ok(self.embeddings.clone())
     }
 
-    fn similar_permanent(&mut self, kind: NoteKind, slug: &str) -> Result<Vec<Near>, Error> {
-        self.check_err("similar_permanent")?;
-        Ok(self.similar_permanent.get(&(kind, slug.to_string())).cloned().unwrap_or_default())
+    fn request_similar_permanent(
+        &mut self,
+        generation: u64,
+        kind: NoteKind,
+        slug: &str,
+        _embedding: Option<Vec<f32>>,
+        _urgent: bool,
+    ) {
+        let result = self
+            .check_err("similar_permanent")
+            .map(|()| self.similar_permanent.get(&(kind, slug.to_string())).cloned().unwrap_or_default());
+        self.push_bg(BgResult::SimilarPermanent {
+            generation,
+            key: (kind, slug.to_string()),
+            result,
+        });
+    }
+
+    fn clear_pending_similar(&mut self) {
+        self.pending_bg
+            .retain(|e| !matches!(e, BgResult::SimilarPermanent { .. }));
     }
 
     fn sources(&mut self) -> Result<Vec<SourceSummary>, Error> {
@@ -212,12 +526,26 @@ impl Store for FakeStore {
         Ok((self.proposals.clone(), self.review_state.clone()))
     }
 
-    fn note(&mut self, slug: &str) -> Result<Note, Error> {
-        self.check_err("note")?;
-        self.notes
-            .get(slug)
-            .cloned()
-            .ok_or_else(|| Error::Permanent(format!("note not found: {slug}")))
+    fn request_review_note(&mut self, generation: u64, slug: &str, _urgent: bool) {
+        let result = self.check_err("note").and_then(|()| {
+            self.notes
+                .get(slug)
+                .cloned()
+                .ok_or_else(|| Error::Permanent(format!("note not found: {slug}")))
+        });
+        self.push_bg(BgResult::ReviewNote {
+            generation,
+            slug: slug.to_string(),
+            result,
+        });
+    }
+
+    fn clear_pending_review_notes(&mut self) {
+        self.pending_bg.retain(|e| !matches!(e, BgResult::ReviewNote { .. }));
+    }
+
+    fn poll_background(&mut self) -> Vec<BgResult> {
+        std::mem::take(&mut self.ready_bg)
     }
 
     fn hubs(&mut self) -> Result<Vec<HubSummary>, Error> {
@@ -294,13 +622,28 @@ impl Store for FakeStore {
 impl Store for std::rc::Rc<std::cell::RefCell<FakeStore>> {
     fn inbox(&mut self) -> Result<Vec<InboxItem>, Error> { self.borrow_mut().inbox() }
     fn inbox_embeddings(&mut self) -> Result<HashMap<(NoteKind, String), Vec<f32>>, Error> { self.borrow_mut().inbox_embeddings() }
-    fn similar_permanent(&mut self, kind: NoteKind, slug: &str) -> Result<Vec<Near>, Error> { self.borrow_mut().similar_permanent(kind, slug) }
+    fn request_similar_permanent(
+        &mut self,
+        generation: u64,
+        kind: NoteKind,
+        slug: &str,
+        embedding: Option<Vec<f32>>,
+        urgent: bool,
+    ) {
+        self.borrow_mut()
+            .request_similar_permanent(generation, kind, slug, embedding, urgent);
+    }
+    fn clear_pending_similar(&mut self) { self.borrow_mut().clear_pending_similar() }
     fn sources(&mut self) -> Result<Vec<SourceSummary>, Error> { self.borrow_mut().sources() }
     fn write(&mut self, note: NewNote) -> Result<Done<WriteOutcome>, Error> { self.borrow_mut().write(note) }
     fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> { self.borrow_mut().promote(from, title, body) }
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error> { self.borrow_mut().delete(notes) }
     fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error> { self.borrow_mut().proposals() }
-    fn note(&mut self, slug: &str) -> Result<Note, Error> { self.borrow_mut().note(slug) }
+    fn request_review_note(&mut self, generation: u64, slug: &str, urgent: bool) {
+        self.borrow_mut().request_review_note(generation, slug, urgent);
+    }
+    fn clear_pending_review_notes(&mut self) { self.borrow_mut().clear_pending_review_notes() }
+    fn poll_background(&mut self) -> Vec<BgResult> { self.borrow_mut().poll_background() }
     fn hubs(&mut self) -> Result<Vec<HubSummary>, Error> { self.borrow_mut().hubs() }
     fn decide(&mut self, key: &str, decision: Option<Decision>) -> Result<(), Error> { self.borrow_mut().decide(key, decision) }
     fn rehub(&mut self, key: &str, hub: &str) -> Result<Rehubbed, Error> { self.borrow_mut().rehub(key, hub) }

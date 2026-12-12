@@ -289,7 +289,9 @@ fn draw_inbox_detail(frame: &mut Frame, app: &App, area: Rect) {
         "Similar permanent notes",
         Style::default().fg(theme.header).add_modifier(Modifier::BOLD),
     )));
-    if similar.is_empty() {
+    if app.is_similar_permanent_loading() {
+        lines.push(Line::from(Span::styled("loading...", Style::default().fg(theme.dim))));
+    } else if similar.is_empty() {
         lines.push(Line::from(Span::styled("none", Style::default().fg(theme.dim))));
     } else {
         for near in similar {
@@ -1078,5 +1080,26 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         let _ = render(&app, 100, 20);
         assert_eq!(app.detail_scroll(), clamped);
+    }
+
+    #[test]
+    fn inbox_detail_shows_loading_while_similar_permanent_is_pending() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = three_store();
+        raw.defer_background = true;
+        raw.embeddings.insert((NoteKind::Fleeting, "20261117000001".into()), vec![1.0, 0.0]);
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+
+        let loading = render(&app, 100, 20);
+        assert!(loading.contains("loading..."), "{loading}");
+
+        store.borrow_mut().flush_background();
+        app.poll_background();
+        let done = render(&app, 100, 20);
+        assert!(!done.contains("loading..."), "{done}");
+        assert!(done.contains("none"), "{done}");
     }
 }

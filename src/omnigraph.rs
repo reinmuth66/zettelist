@@ -10,6 +10,7 @@ use std::process::{Command, Output};
 
 const TARGET: &str = "zl";
 
+#[derive(Clone)]
 pub struct Omnigraph {
     operator_config: PathBuf,
     state_dir: PathBuf,

@@ -16,6 +16,7 @@ use ratatui::crossterm::execute;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use store::CtxStore;
 use theme::Theme;
 
@@ -38,15 +39,29 @@ pub fn run(ctx: Ctx) -> Result<(), Error> {
         theme,
         keys,
     };
-    let mut app = App::new(Box::new(CtxStore(ctx)), settings);
+    let mut app = App::new(Box::new(CtxStore::new(ctx)), settings);
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let _guard = TerminalGuard;
 
-    loop {
+    'main: loop {
+        app.poll_background();
         terminal
             .draw(|f| view::draw(f, &app))
             .map_err(|e| Error::Permanent(format!("could not draw the screen: {e}")))?;
+
+        if app.has_pending_loads() {
+            loop {
+                if event::poll(Duration::from_millis(20))
+                    .map_err(|e| Error::Permanent(format!("could not poll events: {e}")))?
+                {
+                    break;
+                }
+                if app.poll_background() || !app.has_pending_loads() {
+                    continue 'main;
+                }
+            }
+        }
 
         let ev = event::read().map_err(|e| Error::Permanent(format!("could not read a key: {e}")))?;
         match ev {
