@@ -302,22 +302,13 @@ fn draw_inbox_detail(frame: &mut Frame, app: &App, area: Rect) {
 
     let inner_w = area.width.saturating_sub(2);
     let inner_h = area.height.saturating_sub(2);
-    let total_lines = if inner_w == 0 {
-        0
-    } else {
-        lines
-            .iter()
-            .map(|l| l.width().max(1).div_ceil(inner_w as usize))
-            .sum::<usize>()
-            .min(u16::MAX as usize) as u16
-    };
+    let detail = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // 描画と同じ単語の折り返しで数える。枠はまだ付けないので、内側の幅を渡す
+    let total_lines = detail.line_count(inner_w).min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(inner_h);
     app.clamp_detail_scroll(max_scroll);
 
-    let detail = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false })
-        .scroll((app.detail_scroll(), 0));
+    let detail = detail.block(block).scroll((app.detail_scroll(), 0));
     frame.render_widget(detail, area);
 }
 
@@ -1080,6 +1071,21 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         let _ = render(&app, 100, 20);
         assert_eq!(app.detail_scroll(), clamped);
+    }
+
+    #[test]
+    fn inbox_detail_scrolls_to_the_end_of_word_wrapped_body() {
+        // 幅 80 で右の欄の内側は 38 桁。20 文字の単語 3 つ (幅 62) は、単語の区切りで
+        // 3 行に折り返す (幅だけで数えると 2 行)
+        let line = ["a", "b", "c"].map(|c| c.repeat(20)).join(" ");
+        let mut store = three_store();
+        store.inbox[0].body = [line.as_str(); 10].join("\n");
+        let mut app = App::new(Box::new(store), settings());
+        for _ in 0..20 {
+            app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        }
+        let out = render(&app, 80, 20);
+        assert!(out.contains("none"), "{out}");
     }
 
     #[test]
