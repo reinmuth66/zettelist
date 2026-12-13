@@ -380,6 +380,7 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     match prop {
+        Proposal::Source { .. } => {}
         Proposal::Link { from, to, .. } => {
             if body_area.width < 80 {
                 render_review_note(frame, app, from, "New note", body_area);

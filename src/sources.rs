@@ -5,12 +5,13 @@ use crate::error::Error;
 use crate::http::Fetch;
 use crate::omnigraph::Omnigraph;
 use crate::propose::{ensure_review, MAIN, REVIEW};
+use crate::queue::{Job, Queue};
 use crate::source_ref;
 use crate::source_slug;
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 const SOURCE_RETURN: &str = "$s.id as id, $s.slug as slug, $s.title as title, $s.author as author, \
@@ -252,4 +253,117 @@ pub fn register(
 
     row.set_provenance(&prov);
     og.load(REVIEW, &[row.line()])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Title,
+    Author,
+    Year,
+    Slug,
+}
+
+/// review の Source の 1 項目を直し、取得元を user にする。review.lock を自分で取る。
+pub fn edit(og: &Omnigraph, lock_path: &Path, id: &str, field: Field, value: &str) -> Result<(), Error> {
+    let _lock = crate::review::lock_review(lock_path)?;
+    ensure_review(og)?;
+
+    let mut row = match read(og, REVIEW, id)? {
+        Some(r) => r,
+        None => read(og, MAIN, id)?.ok_or_else(|| Error::Invalid(format!("no source '{id}'")))?,
+    };
+
+    let field_key = match field {
+        Field::Title => {
+            let v = value.trim();
+            if v.is_empty() {
+                return Err(Error::Invalid("title cannot be empty".to_string()));
+            }
+            row.title = v.to_string();
+            "title"
+        }
+        Field::Author => {
+            let v = value.trim();
+            row.author = if v.is_empty() { None } else { Some(v.to_string()) };
+            "author"
+        }
+        Field::Year => {
+            let v = value.trim();
+            if v.is_empty() || !v.chars().all(|c| c.is_ascii_digit()) {
+                return Err(Error::Invalid(format!("invalid year '{value}'")));
+            }
+            let y: i32 = v.parse().map_err(|_| Error::Invalid(format!("invalid year '{value}'")))?;
+            row.year = Some(y);
+            "year"
+        }
+        Field::Slug => {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+                return Err(Error::Invalid(format!("invalid slug '{value}'")));
+            }
+            let taken = used_slugs(og, id)?;
+            if taken.contains(value) {
+                return Err(Error::Invalid(format!("slug '{value}' is already used")));
+            }
+            row.slug = value.to_string();
+            "slug"
+        }
+    };
+
+    let mut prov = row.provenance();
+    prov.insert(field_key.to_string(), "user".to_string());
+    row.set_provenance(&prov);
+    og.load(REVIEW, &[row.line()])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchState {
+    Fetching,
+    Failed,
+    NotFetched,
+}
+
+/// 変わっていない (changed == false) 出典の提案ごとの状態。待ち行列にあれば Fetching、失敗の一覧にあれば Failed。
+pub fn fetch_states(queue: &Queue) -> Result<HashMap<String, FetchState>, Error> {
+    let mut states = HashMap::new();
+    for entry in queue.failed()? {
+        if let Job::RegisterSource { id } = entry.job {
+            states.insert(id, FetchState::Failed);
+        }
+    }
+    for entry in queue.pending()? {
+        if let Job::RegisterSource { id } = entry.job {
+            states.insert(id, FetchState::Fetching);
+        }
+    }
+    Ok(states)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::{Job, Queue};
+    use tempfile::tempdir;
+
+    #[test]
+    fn fetch_states_reads_pending_and_failed() {
+        let dir = tempdir().unwrap();
+        let q = Queue::open(dir.path()).unwrap();
+        q.push(Job::RegisterSource { id: "isbn:9784774142043".to_string() }).unwrap();
+        q.push(Job::RegisterSource { id: "doi:10.1234/failed".to_string() }).unwrap();
+        q.push(Job::Backup { message: "ignore".to_string() }).unwrap();
+
+        let failed_entry = q
+            .pending()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.job == Job::RegisterSource { id: "doi:10.1234/failed".to_string() })
+            .unwrap();
+        q.fail(failed_entry, "not found").unwrap();
+
+        let states = fetch_states(&q).unwrap();
+        assert_eq!(states.get("isbn:9784774142043"), Some(&FetchState::Fetching));
+        assert_eq!(states.get("doi:10.1234/failed"), Some(&FetchState::Failed));
+        assert_eq!(states.get("url:https://example.com"), None);
+        assert_eq!(states.len(), 2);
+    }
 }

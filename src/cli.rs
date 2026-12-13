@@ -502,6 +502,14 @@ fn review_list(json: bool) -> Result<(), Error> {
         };
         let mut line = format!("{key}  {}", mark(decision));
         match p {
+            Proposal::Source { row, .. } => {
+                values.push(json!({
+                    "key": key, "type": "source", "slug": row.slug, "title": row.title,
+                    "decision": name, "reason": reason,
+                }));
+                let slug = if row.slug.is_empty() { "(no slug)" } else { &row.slug };
+                line = format!("{key}  {slug}  {}", row.title);
+            }
             Proposal::Link { from, to, similarity } => {
                 values.push(json!({
                     "key": key, "type": "link", "from": from, "to": to,
@@ -552,8 +560,8 @@ fn merge(json: bool, yes: bool) -> Result<(), Error> {
     warn_worker(done.worker_warning);
     output(
         json,
-        json!({"links": done.value.links, "hubs": done.value.hubs}),
-        &format!("Merged ({} links, {} hubs)", done.value.links, done.value.hubs),
+        json!({"sources": done.value.sources, "links": done.value.links, "hubs": done.value.hubs}),
+        &format!("Merged ({} sources, {} links, {} hubs)", done.value.sources, done.value.links, done.value.hubs),
     );
     Ok(())
 }

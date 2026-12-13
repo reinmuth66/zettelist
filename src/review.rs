@@ -8,6 +8,7 @@ use crate::error::Error;
 use crate::omnigraph::Omnigraph;
 use crate::propose::{ensure_review, MAIN, REVIEW};
 use crate::queue::{Job, Queue};
+use crate::sources::{self, SourceRow};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,14 +18,16 @@ use std::path::Path;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Proposal {
+    Source { row: SourceRow, changed: bool },
     Link { from: String, to: String, similarity: f32 },
     Hub { hub: String, note: String },
 }
 
 impl Proposal {
-    /// 判断を結びつける鍵。`link:<from>:<to>` / `hub:<hub>:<note>`。
+    /// 判断を結びつける鍵。`source:<id>` / `link:<from>:<to>` / `hub:<hub>:<note>`。
     pub fn key(&self) -> String {
         match self {
+            Proposal::Source { row, .. } => format!("source:{}", row.id),
             Proposal::Link { from, to, .. } => format!("link:{from}:{to}"),
             Proposal::Hub { hub, note } => format!("hub:{hub}:{note}"),
         }
@@ -33,6 +36,7 @@ impl Proposal {
     /// review に書く JSONL の行。`reason` は Links だけに付く。
     fn line(&self, reason: Option<&str>) -> Value {
         match self {
+            Proposal::Source { row, .. } => row.line(),
             Proposal::Link { from, to, similarity } => {
                 let mut data = json!({"similarity":similarity});
                 if let Some(r) = reason {
@@ -96,12 +100,16 @@ impl ReviewState {
 pub struct Summary {
     pub links: usize,
     pub hubs: usize,
+    pub sources: usize,
 }
 
 impl Summary {
     /// バックアップのコミットメッセージ。0 件の種類は書かない。
     pub fn message(&self) -> String {
         let mut parts = Vec::new();
+        if self.sources > 0 {
+            parts.push(format!("sources {}", self.sources));
+        }
         if self.links > 0 {
             parts.push(format!("links {}", self.links));
         }
@@ -139,24 +147,51 @@ fn includes_on(og: &Omnigraph, branch: &str) -> Result<Vec<(String, String)>, Er
     Ok(rows.iter().map(|r| (text(r, "hub"), text(r, "perm"))).collect())
 }
 
-/// review にあって main にない Links と Includes。Links を先に、近い順。
-/// review ブランチがまだなければ、提案はない (ブランチは作らない)。
+/// review にあって main と違う Source と main で slug が空の Source、および review にあって main にない Links と Includes。
+/// 出典、リンク (近い順)、Hub の順。review ブランチがまだなくても仮の Source は返す (ブランチは作らない)。
 pub fn list_proposals(og: &Omnigraph) -> Result<Vec<Proposal>, Error> {
-    if !og.branches()?.iter().any(|b| b == REVIEW) {
-        return Ok(Vec::new());
+    let has_review = og.branches()?.iter().any(|b| b == REVIEW);
+    let main_sources: HashMap<String, SourceRow> =
+        sources::read_all(og, MAIN)?.into_iter().map(|r| (r.id.clone(), r)).collect();
+    let review_sources: HashMap<String, SourceRow> = if has_review {
+        sources::read_all(og, REVIEW)?.into_iter().map(|r| (r.id.clone(), r)).collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut proposals: Vec<Proposal> = Vec::new();
+    let mut source_proposals: Vec<(bool, SourceRow)> = Vec::new();
+    for (id, main_row) in &main_sources {
+        if let Some(rev_row) = review_sources.get(id) {
+            if rev_row != main_row {
+                source_proposals.push((true, rev_row.clone()));
+                continue;
+            }
+        }
+        if main_row.slug.is_empty() {
+            source_proposals.push((false, main_row.clone()));
+        }
     }
+    source_proposals.sort_by(|(cx, rx), (cy, ry)| (!*cx).cmp(&!*cy).then_with(|| rx.id.cmp(&ry.id)));
+    proposals.extend(source_proposals.into_iter().map(|(changed, row)| Proposal::Source { row, changed }));
+
+    if !has_review {
+        return Ok(proposals);
+    }
+
     let in_main: HashSet<(String, String)> = links_on(og, MAIN)?.into_iter().map(|(a, b, _)| (a, b)).collect();
-    let mut proposals: Vec<Proposal> = links_on(og, REVIEW)?
+    let mut links: Vec<Proposal> = links_on(og, REVIEW)?
         .into_iter()
         .filter(|(a, b, _)| !in_main.contains(&(a.clone(), b.clone())))
         .map(|(from, to, similarity)| Proposal::Link { from, to, similarity })
         .collect();
     let sim = |p: &Proposal| match p {
         Proposal::Link { similarity, .. } => *similarity,
-        Proposal::Hub { .. } => 0.0,
+        Proposal::Source { .. } | Proposal::Hub { .. } => 0.0,
     };
     // 類似度が同じなら鍵の順にして、並びを毎回同じにする
-    proposals.sort_by(|x, y| sim(y).total_cmp(&sim(x)).then_with(|| x.key().cmp(&y.key())));
+    links.sort_by(|x, y| sim(y).total_cmp(&sim(x)).then_with(|| x.key().cmp(&y.key())));
+    proposals.extend(links);
 
     let hubs_in_main: HashSet<(String, String)> = includes_on(og, MAIN)?.into_iter().collect();
     let mut hubs: Vec<(String, String)> =
@@ -166,17 +201,29 @@ pub fn list_proposals(og: &Omnigraph) -> Result<Vec<Proposal>, Error> {
     Ok(proposals)
 }
 
-/// review から提案の 1 本を消す。なければ何も起きない。
-fn delete_from_review(og: &Omnigraph, p: &Proposal) -> Result<(), Error> {
-    let (query, a, b) = match p {
-        Proposal::Link { from, to, .. } => {
-            ("query d($a: String, $b: String) { delete Links where @src = $a and @dst = $b }", from, to)
+/// review から提案の 1 本を消す。出典で `changed == true` のものは main の行を書き戻す。
+fn delete_from_review(og: &Omnigraph, p: &Proposal, main_sources: &HashMap<String, SourceRow>) -> Result<(), Error> {
+    match p {
+        Proposal::Source { row, changed } => {
+            if !changed {
+                return Ok(());
+            }
+            if let Some(main_row) = main_sources.get(&row.id) {
+                og.load(REVIEW, &[main_row.line()])?;
+            }
+            Ok(())
         }
-        Proposal::Hub { hub, note } => {
-            ("query d($a: String, $b: String) { delete Includes where @src = $a and @dst = $b }", hub, note)
-        }
-    };
-    og.mutate(REVIEW, query, json!({"a": a, "b": b}))
+        Proposal::Link { from, to, .. } => og.mutate(
+            REVIEW,
+            "query d($a: String, $b: String) { delete Links where @src = $a and @dst = $b }",
+            json!({"a": from, "b": to}),
+        ),
+        Proposal::Hub { hub, note } => og.mutate(
+            REVIEW,
+            "query d($a: String, $b: String) { delete Includes where @src = $a and @dst = $b }",
+            json!({"a": hub, "b": note}),
+        ),
+    }
 }
 
 /// `review.lock` を取る (ほかが持っていれば待つ)。ロックはファイルを閉じると外れる。
@@ -195,20 +242,27 @@ fn main_nodes(og: &Omnigraph) -> Result<(HashSet<String>, HashSet<String>), Erro
     Ok((slugs("Permanent")?, slugs("Hub")?))
 }
 
-/// 提案の両端 (Permanent と Hub) が main にあれば true。
+/// 提案の両端 (Permanent / Hub) または出典 (Source) が main にあれば true。
 /// ないものを review に書くと、load が毎回 400 になって apply が終わらない。
-fn endpoints_exist(p: &Proposal, permanents: &HashSet<String>, hubs: &HashSet<String>) -> bool {
+fn endpoints_exist(
+    p: &Proposal,
+    permanents: &HashSet<String>,
+    hubs: &HashSet<String>,
+    main_sources: &HashMap<String, SourceRow>,
+) -> bool {
     match p {
+        Proposal::Source { row, .. } => main_sources.contains_key(&row.id),
         Proposal::Link { from, to, .. } => permanents.contains(from) && permanents.contains(to),
         Proposal::Hub { hub, note } => hubs.contains(hub) && permanents.contains(note),
     }
 }
 
-/// main にある Links と Includes の鍵
-fn main_keys(og: &Omnigraph) -> Result<HashSet<String>, Error> {
+/// main にある Links、Includes、登録済み (slug 非空) の Source の鍵
+fn main_keys(og: &Omnigraph, main_sources: &HashMap<String, SourceRow>) -> Result<HashSet<String>, Error> {
     let mut keys: HashSet<String> =
         links_on(og, MAIN)?.into_iter().map(|(from, to, similarity)| Proposal::Link { from, to, similarity }.key()).collect();
     keys.extend(includes_on(og, MAIN)?.into_iter().map(|(hub, note)| Proposal::Hub { hub, note }.key()));
+    keys.extend(main_sources.values().filter(|r| !r.slug.is_empty()).map(|r| format!("source:{}", r.id)));
     Ok(keys)
 }
 
@@ -232,15 +286,20 @@ pub fn apply(og: &Omnigraph, state_path: &Path, queue: &Queue) -> Result<Summary
     //    review から消えていれば手順 4 で書き戻す
     let mut state = ReviewState::load(state_path)?;
     let proposals = list_proposals(og)?;
+    let main_sources: HashMap<String, SourceRow> =
+        sources::read_all(og, MAIN)?.into_iter().map(|r| (r.id.clone(), r)).collect();
     // 手順 3 は review にしか触れないので、手順 4 でもこのまま使える
-    let in_main = main_keys(og)?;
+    let in_main = main_keys(og, &main_sources)?;
     {
         let ReviewState { decisions, reinsert } = &mut state;
-        // 端の Permanent や Hub が main から消えた提案は、書き戻せないので判断ごと捨てる
+        // 端の Permanent や Hub、あるいは Source が main から消えた提案は、書き戻せないので判断ごと捨てる
         // (残すと review への load が毎回失敗して、apply が終わらない)
         let (permanents, hubs) = main_nodes(og)?;
-        let dead: Vec<String> =
-            reinsert.iter().filter(|p| !endpoints_exist(p, &permanents, &hubs)).map(Proposal::key).collect();
+        let dead: Vec<String> = reinsert
+            .iter()
+            .filter(|p| !endpoints_exist(p, &permanents, &hubs, &main_sources))
+            .map(Proposal::key)
+            .collect();
         reinsert.retain(|p| !dead.contains(&p.key()));
         for key in &dead {
             decisions.remove(key);
@@ -252,6 +311,9 @@ pub fn apply(og: &Omnigraph, state_path: &Path, queue: &Queue) -> Result<Summary
         });
         reinsert.retain(|p| !matches!(decisions.get(&p.key()), Some(Decision::Reject)));
         for p in &proposals {
+            if matches!(p, Proposal::Source { changed: false, .. }) {
+                continue;
+            }
             let key = p.key();
             if !decisions.contains_key(&key) && !reinsert.iter().any(|r| r.key() == key) {
                 reinsert.push(p.clone());
@@ -266,22 +328,22 @@ pub fn apply(og: &Omnigraph, state_path: &Path, queue: &Queue) -> Result<Summary
     // 3. 却下したものと、判断のない reinsert のものを review から消す
     for (key, d) in &state.decisions {
         if let (Decision::Reject, Some(p)) = (d, by_key.get(key)) {
-            delete_from_review(og, p)?;
+            delete_from_review(og, p, &main_sources)?;
         }
     }
     for p in &undecided {
-        delete_from_review(og, p)?;
+        delete_from_review(og, p, &main_sources)?;
     }
 
     // 4. 採用したもののうち、理由つきのリンクは理由を付けて書き直す (`@key` なので 1 本のまま)。
-    //    前回の手順 3 で review から消えたまま採用されたもの (reinsert にだけ残る) は、元の類似度で書き戻す。
-    //    すでに merge 済み (main にある) ものは、理由まで main に入っているので書かない
+    //    前回の手順 3 で review から消えたまま採用されたもの (reinsert にだけ残る) は、元の値で書き戻す。
+    //    すでに merge 済み (main にある) ものは、そのまま main に入っているので書かない
     let mut writes = Vec::new();
     for (key, d) in &state.decisions {
         let Decision::Adopt { reason } = d else { continue };
         let reason = reason.as_deref().filter(|r| !r.is_empty());
         if let Some(p) = by_key.get(key) {
-            if reason.is_some() {
+            if reason.is_some() && matches!(p, Proposal::Link { .. }) {
                 writes.push(p.line(reason));
             }
         } else if !in_main.contains(key) {
@@ -297,12 +359,16 @@ pub fn apply(og: &Omnigraph, state_path: &Path, queue: &Queue) -> Result<Summary
 
     // 6. 未判断のものを review に書き戻す。判断は片付ける
     ensure_review(og)?;
-    let lines: Vec<Value> = undecided.iter().map(|p| p.line(None)).collect();
+    let lines: Vec<Value> = undecided
+        .iter()
+        .filter(|p| !matches!(p, Proposal::Source { changed: false, .. }))
+        .map(|p| p.line(None))
+        .collect();
     og.load(REVIEW, &lines)?;
     let adopted = |prefix: &str| {
         state.decisions.iter().filter(|(k, d)| k.starts_with(prefix) && matches!(d, Decision::Adopt { .. })).count()
     };
-    let summary = Summary { links: adopted("link:"), hubs: adopted("hub:") };
+    let summary = Summary { links: adopted("link:"), hubs: adopted("hub:"), sources: adopted("source:") };
     state.decisions.clear();
     state.reinsert.clear();
     state.save(state_path)?;
@@ -324,8 +390,20 @@ pub fn decide(
     decision: Option<Decision>,
 ) -> Result<(), Error> {
     let _lock = lock_review(lock_path)?;
-    if !list_proposals(og)?.iter().any(|p| p.key() == key) {
+    let proposals = list_proposals(og)?;
+    let Some(proposal) = proposals.iter().find(|p| p.key() == key) else {
         return Err(Error::Invalid(format!("no proposal '{key}'")));
+    };
+    if let Proposal::Source { row, .. } = proposal {
+        match &decision {
+            Some(Decision::Adopt { .. }) if row.slug.is_empty() => {
+                return Err(Error::Invalid("set a slug before adopting".to_string()));
+            }
+            Some(Decision::Reject) => {
+                return Err(Error::Invalid("sources cannot be rejected".to_string()));
+            }
+            _ => {}
+        }
     }
     let mut state = ReviewState::load(state_path)?;
     match decision {
@@ -432,6 +510,7 @@ pub fn unrehub(og: &Omnigraph, state_path: &Path, lock_path: &Path, r: &Rehubbed
                 hub: r.hub.clone(),
                 note: r.note.clone(),
             },
+            &HashMap::new(),
         )?;
     }
     let mut state = ReviewState::load(state_path)?;

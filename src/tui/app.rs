@@ -508,7 +508,7 @@ impl App {
                                 let is_current = match self.current_proposal() {
                                     Some(Proposal::Link { from, to, .. }) => from == &slug || to == &slug,
                                     Some(Proposal::Hub { note, .. }) => note == &slug,
-                                    None => false,
+                                    Some(Proposal::Source { .. }) | None => false,
                                 };
                                 if is_current {
                                     self.record_error(e.to_string());
@@ -859,6 +859,7 @@ impl App {
         let mut hubs = 0;
         for p in &self.proposals {
             match p {
+                Proposal::Source { .. } => {}
                 Proposal::Link { .. } => links += 1,
                 Proposal::Hub { .. } => hubs += 1,
             }
@@ -938,6 +939,7 @@ impl App {
             return;
         };
         match prop {
+            Proposal::Source { .. } => {}
             Proposal::Link { from, to, .. } => {
                 self.request_review_note(&to, true);
                 self.request_review_note(&from, true);
@@ -966,6 +968,7 @@ impl App {
         let mut slugs = Vec::new();
         for idx in order {
             match &self.proposals[idx] {
+                Proposal::Source { .. } => {}
                 Proposal::Link { from, to, .. } => {
                     slugs.push(from.clone());
                     slugs.push(to.clone());
@@ -1271,7 +1274,7 @@ impl App {
             match self.store.merge() {
                 Ok(done) => {
                     let s = done.value;
-                    let mut msg = format!("Merged ({} links, {} hubs)", s.links, s.hubs);
+                    let mut msg = format!("Merged ({} sources, {} links, {} hubs)", s.sources, s.links, s.hubs);
                     let has_warning = done.queue_warning.is_some() || done.worker_warning.is_some();
                     for w in [done.queue_warning, done.worker_warning].into_iter().flatten() {
                         msg.push_str(" / ");

@@ -737,7 +737,7 @@ impl Store for FakeStore {
     fn merge(&mut self) -> Result<Done<Summary>, Error> {
         self.check_err("merge")?;
         Ok(Done {
-            value: Summary { links: 0, hubs: 0 },
+            value: Summary { links: 0, hubs: 0, sources: 0 },
             queue_warning: None,
             worker_warning: None,
         })

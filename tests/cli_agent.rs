@@ -714,7 +714,7 @@ fn adopt_with_reason_then_merge() {
     );
     assert_eq!(ok, json!({"ok": true}));
     let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--merge", "--yes", "--json"]).output().unwrap());
-    assert_eq!(out, json!({"links": 1, "hubs": 0}));
+    assert_eq!(out, json!({"sources": 0, "links": 1, "hubs": 0}));
     assert_eq!(main_links(&og), vec![(a.clone(), b.clone(), Some("同じ話".to_string()))]);
     let jobs = pending(dir.path());
     assert_eq!(jobs.len(), 1, "{jobs:?}");
@@ -736,7 +736,7 @@ fn reject_then_merge_drops() {
     let ok = json_out(&zl_on(&server, dir.path(), 0.0).args(["--reject", &key_ab, "--json"]).output().unwrap());
     assert_eq!(ok, json!({"ok": true}));
     let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--merge", "--yes", "--json"]).output().unwrap());
-    assert_eq!(out, json!({"links": 0, "hubs": 0}));
+    assert_eq!(out, json!({"sources": 0, "links": 0, "hubs": 0}));
     assert!(main_links(&og).is_empty());
     let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--review", "--json"]).output().unwrap());
     let keys: Vec<_> = out.as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap().to_string()).collect();
@@ -795,6 +795,60 @@ fn merge_requires_yes() {
     assert!(pending(dir.path()).is_empty());
     let state = std::fs::read_to_string(review_json_path(dir.path())).unwrap();
     assert!(state.contains(&key_ab), "判断が残っているはず: {state}");
+}
+
+#[test]
+fn review_lists_source_proposals() {
+    let server = TestServer::start();
+    let og = server.og();
+    let dir = tempfile::tempdir().unwrap();
+    let now = Local::now();
+    // 取得済みの Source と仮のままの Source を用意
+    write_note(&og, &new_note("メモ A", Some("978-4-7741-4204-3"), now)).unwrap();
+    write_note(&og, &new_note("メモ B", Some("978-4-0000-0000-1"), now + Duration::minutes(1))).unwrap();
+    ensure_review(&og).unwrap();
+    og.load(
+        "review",
+        &[json!({"type":"Source","data":{
+            "id":"isbn:9784774142043",
+            "slug":"yamamoto2010",
+            "title":"Webを支える技術",
+            "author":"山本陽平",
+            "year":2010,
+            "kind":"book",
+            "input":"978-4-7741-4204-3",
+            "provenance":"{\"title\":\"NDL\",\"slug\":\"rule\"}"
+        }})],
+    )
+    .unwrap();
+
+    let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--review", "--json"]).output().unwrap());
+    let items = out.as_array().unwrap();
+    assert_eq!(items.len(), 2, "{out}");
+    assert_eq!(items[0]["key"], "source:isbn:9784774142043");
+    assert_eq!(items[0]["type"], "source");
+    assert_eq!(items[0]["slug"], "yamamoto2010");
+    assert_eq!(items[0]["title"], "Webを支える技術");
+    assert_eq!(items[1]["key"], "source:isbn:9784000000001");
+    assert_eq!(items[1]["type"], "source");
+    assert_eq!(items[1]["slug"], "");
+    assert_eq!(items[1]["title"], "978-4-0000-0000-1");
+
+    let human = zl_on(&server, dir.path(), 0.0).arg("--review").output().unwrap();
+    assert!(human.status.success(), "{}", String::from_utf8_lossy(&human.stderr));
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[0], "source:isbn:9784774142043  yamamoto2010  Webを支える技術");
+    assert_eq!(lines[1], "source:isbn:9784000000001  (no slug)  978-4-0000-0000-1");
+
+    // CLI の --reject source:... は Invalid (exit code 2)
+    let rej = zl_on(&server, dir.path(), 0.0)
+        .args(["--reject", "source:isbn:9784774142043", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(rej.status.code(), Some(2), "{}", String::from_utf8_lossy(&rej.stderr));
+    let err: serde_json::Value = serde_json::from_slice(&rej.stderr).unwrap();
+    assert_eq!(err["kind"], "invalid");
 }
 
 #[test]
