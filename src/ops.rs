@@ -118,6 +118,26 @@ pub fn retry_all(ctx: &Ctx) -> Result<Done<usize>, Error> {
     Ok(Done { value: count, queue_warning: None, worker_warning })
 }
 
+/// 仮の Source (slug が空) のうち、まだ待ち行列にも失敗一覧にも無いものに登録ジョブを積む。
+pub fn register_sources(ctx: &Ctx) -> Result<Done<usize>, Error> {
+    let ids = crate::sources::provisional_ids(&ctx.og)?;
+    let mut existing = HashSet::new();
+    for entry in ctx.queue.pending()?.into_iter().chain(ctx.queue.failed()?) {
+        if let Job::RegisterSource { id } = entry.job {
+            existing.insert(id);
+        }
+    }
+    let mut queued = 0;
+    for id in ids {
+        if !existing.contains(&id) {
+            ctx.queue.push(Job::RegisterSource { id })?;
+            queued += 1;
+        }
+    }
+    let worker_warning = if queued > 0 { start_worker(ctx) } else { None };
+    Ok(Done { value: queued, queue_warning: None, worker_warning })
+}
+
 /// inbox に出す近いノートの上限
 const SIMILAR_INBOX: usize = 10;
 /// Permanent に出す近いノートの上限

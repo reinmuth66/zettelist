@@ -1092,3 +1092,64 @@ fn json_without_action_is_an_error_not_success() {
     assert!(err["error"].as_str().is_some_and(|m| m.contains("cannot start the TUI")), "{err}");
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn register_sources_queues_each_provisional_source_once() {
+    let server = TestServer::start();
+    let og = server.og();
+    let now = Local::now();
+    // write_note は待ち行列に積まないので、仮の Source (slug が空) だけが main にできる
+    write_note(&og, &new_note("本1", Some("9784480068998"), now)).unwrap();
+    write_note(&og, &new_note("論文1", Some("10.1145/3290605.3300233"), now + Duration::seconds(1))).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--register-sources", "--json"]).output().unwrap());
+    assert_eq!(out["queued"], 2);
+    let queued = pending(dir.path());
+    assert_eq!(queued.len(), 2);
+    assert!(queued.iter().all(|e| e["job"].get("RegisterSource").is_some()), "{queued:?}");
+
+    // すでに pending にあるので 2 回目は積まない
+    let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--register-sources", "--json"]).output().unwrap());
+    assert_eq!(out["queued"], 0);
+    assert_eq!(pending(dir.path()).len(), 2);
+
+    // 1 件を failed に移しても、まだ積まない
+    let q = Queue::open(&dir.path().join("state")).unwrap();
+    let entry = q.next_ready(std::time::SystemTime::now() + std::time::Duration::from_secs(1)).unwrap().unwrap();
+    q.fail(entry, "一時的な失敗").unwrap();
+    assert_eq!(pending(dir.path()).len(), 1);
+    assert_eq!(failed_ids(dir.path()).len(), 1);
+
+    let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--register-sources", "--json"]).output().unwrap());
+    assert_eq!(out["queued"], 0);
+    assert_eq!(pending(dir.path()).len(), 1);
+    assert_eq!(failed_ids(dir.path()).len(), 1);
+}
+
+#[test]
+fn register_sources_human_output_and_conflicts() {
+    let server = TestServer::start();
+    let og = server.og();
+    write_note(&og, &new_note("本1", Some("9784480068998"), Local::now())).unwrap();
+    write_note(&og, &new_note("論文1", Some("10.1145/3290605.3300233"), Local::now() + Duration::seconds(1)))
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = zl_on(&server, dir.path(), 0.0).arg("--register-sources").output().unwrap();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert_eq!(String::from_utf8(first.stdout).unwrap().trim(), "Queued 2 source registrations");
+
+    let second = zl_on(&server, dir.path(), 0.0).arg("--register-sources").output().unwrap();
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    assert_eq!(String::from_utf8(second.stdout).unwrap().trim(), "No sources to register");
+
+    for args in [
+        vec!["--register-sources", "--inbox"],
+        vec!["--register-sources", "--reason", "理由"],
+        vec!["--register-sources", "--force"],
+    ] {
+        let output = zl(dir.path()).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}

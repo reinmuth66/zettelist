@@ -19,7 +19,7 @@ use std::process::ExitCode;
 /// Write and organize a Zettelkasten on Omnigraph
 #[derive(Parser)]
 #[command(name = "zettelist", version)]
-#[command(group = ArgGroup::new("action").args(["worker", "reembed", "backup", "inbox", "show", "similar", "review", "promote", "delete", "adopt", "reject", "undecide", "merge", "failed", "retry", "retry_all", "discard", "skill_export"]).multiple(false))]
+#[command(group = ArgGroup::new("action").args(["worker", "reembed", "register_sources", "backup", "inbox", "show", "similar", "review", "promote", "delete", "adopt", "reject", "undecide", "merge", "failed", "retry", "retry_all", "discard", "skill_export"]).multiple(false))]
 #[command(group = ArgGroup::new("promote_body").args(["promote_body_text", "promote_body_file"]).multiple(false))]
 struct Cli {
     /// Source (ISBN, DOI, arXiv ID, URL, or a registered slug)
@@ -49,6 +49,10 @@ struct Cli {
     /// Rebuild the embeddings of all notes
     #[arg(long)]
     reembed: bool,
+
+    /// Queue registration for provisional sources
+    #[arg(long)]
+    register_sources: bool,
 
     /// Export main to backup.repo and commit it
     #[arg(long)]
@@ -100,7 +104,7 @@ struct Cli {
         value_name = "REASON",
         requires = "adopt",
         // 別の操作が選ばれていると `requires` だけでは弾けないので、並べて排他にする
-        conflicts_with_all = ["worker", "reembed", "backup", "inbox", "show", "similar", "review", "promote", "delete", "reject", "undecide", "merge", "failed", "retry", "retry_all", "discard", "skill_export"]
+        conflicts_with_all = ["worker", "reembed", "register_sources", "backup", "inbox", "show", "similar", "review", "promote", "delete", "reject", "undecide", "merge", "failed", "retry", "retry_all", "discard", "skill_export"]
     )]
     reason: Option<String>,
 
@@ -141,7 +145,7 @@ struct Cli {
         long,
         requires = "skill_export",
         // 別の操作が選ばれていると `requires` だけでは弾けないので、並べて排他にする
-        conflicts_with_all = ["worker", "reembed", "backup", "inbox", "show", "similar", "review", "promote", "delete", "adopt", "reject", "undecide", "merge", "failed", "retry", "retry_all", "discard"]
+        conflicts_with_all = ["worker", "reembed", "register_sources", "backup", "inbox", "show", "similar", "review", "promote", "delete", "adopt", "reject", "undecide", "merge", "failed", "retry", "retry_all", "discard"]
     )]
     force: bool,
 
@@ -161,6 +165,7 @@ enum Action {
     Write(NewNote),
     Worker { once: bool },
     Reembed,
+    RegisterSources,
     Backup,
     Inbox,
     Show(String),
@@ -186,6 +191,8 @@ impl Cli {
             Action::Worker { once: self.once }
         } else if self.reembed {
             Action::Reembed
+        } else if self.register_sources {
+            Action::RegisterSources
         } else if self.backup {
             Action::Backup
         } else if self.inbox {
@@ -312,6 +319,7 @@ fn dispatch(json: bool, action: Action) -> Result<(), Error> {
             output(json, json!({"count": count}), &format!("Queued {count} embeddings"));
             Ok(())
         }
+        Action::RegisterSources => register_sources(json),
         Action::Write(note) => write(json, note),
         Action::Inbox => inbox_list(json),
         Action::Show(slug) => show(json, &slug),
@@ -589,6 +597,20 @@ fn retry_all(json: bool) -> Result<(), Error> {
     let done = ops::retry_all(&ctx)?;
     warn_worker(done.worker_warning);
     output(json, json!({"ok": true}), &format!("Queued {} retries", done.value));
+    Ok(())
+}
+
+/// `--register-sources`
+fn register_sources(json: bool) -> Result<(), Error> {
+    let ctx = Ctx::from_env()?;
+    let done = ops::register_sources(&ctx)?;
+    warn_worker(done.worker_warning);
+    let human = if done.value == 0 {
+        "No sources to register".to_string()
+    } else {
+        format!("Queued {} source registrations", done.value)
+    };
+    output(json, json!({"queued": done.value}), &human);
     Ok(())
 }
 
