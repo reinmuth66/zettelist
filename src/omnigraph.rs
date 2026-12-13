@@ -10,6 +10,14 @@ use std::process::{Command, Output};
 
 const TARGET: &str = "zl";
 
+/// `branch merge` で返る衝突の 1 件。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct MergeConflict {
+    pub type_name: String,
+    pub entity_id: String,
+    pub kind: String,
+}
+
 #[derive(Clone)]
 pub struct Omnigraph {
     operator_config: PathBuf,
@@ -53,14 +61,19 @@ impl Omnigraph {
         self
     }
 
-    /// `omnigraph <sub> --operator-config ... --target zl <args>` を実行し、成功時の標準出力を返す。
-    fn run(&self, sub: &str, args: &[&str]) -> Result<String, Error> {
+    /// `omnigraph <sub> --operator-config ... --target zl <args>` を実行し、生の出力を返す。
+    fn run_raw(&self, sub: &str, args: &[&str]) -> Result<Output, Error> {
         let mut cmd = Command::new("omnigraph");
         cmd.arg(sub).arg("--operator-config").arg(&self.operator_config).args(["--target", TARGET]).args(args);
         if let Some(home) = &self.home {
             cmd.env("OMNIGRAPH_HOME", home);
         }
-        let out = cmd.output().map_err(|e| Error::Transient(format!("cannot start omnigraph: {e}")))?;
+        cmd.output().map_err(|e| Error::Transient(format!("cannot start omnigraph: {e}")))
+    }
+
+    /// `omnigraph <sub> --operator-config ... --target zl <args>` を実行し、成功時の標準出力を返す。
+    fn run(&self, sub: &str, args: &[&str]) -> Result<String, Error> {
+        let out = self.run_raw(sub, args)?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
@@ -119,6 +132,21 @@ impl Omnigraph {
         Ok(())
     }
 
+    /// `branch merge <from> into <into>` を実行する。
+    /// 通れば `Ok(vec![])`。409 で `code` が `conflict` なら `merge_conflicts` を `Ok(conflicts)` で返す (何も変わっていない)。
+    pub fn merge(&self, from: &str, into: &str) -> Result<Vec<MergeConflict>, Error> {
+        let stmt = format!("branch merge {from} into {into}");
+        let out = self.run_raw("mutate", &["-e", &stmt, "--json"])?;
+        if out.status.success() {
+            return Ok(Vec::new());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(conflicts) = parse_merge_conflicts(&stdout) {
+            return Ok(conflicts);
+        }
+        Err(classify(&out))
+    }
+
     pub fn branches(&self) -> Result<Vec<String>, Error> {
         let out = self.run("query", &["-e", "branch list", "--json"])?;
         Ok(rows_of(&out)?.into_iter().filter_map(|r| r.get("name").and_then(Value::as_str).map(String::from)).collect())
@@ -152,6 +180,21 @@ fn rows_of(stdout: &str) -> Result<Vec<Map<String, Value>>, Error> {
 
 fn truncate(s: &str) -> String {
     s.chars().take(500).collect()
+}
+
+fn parse_merge_conflicts(stdout: &str) -> Option<Vec<MergeConflict>> {
+    let v: Value = serde_json::from_str(stdout).ok()?;
+    if v.get("http_status").and_then(Value::as_u64) != Some(409) {
+        return None;
+    }
+    if v.get("code").and_then(Value::as_str) != Some("conflict") {
+        return None;
+    }
+    let conflicts: Vec<MergeConflict> = serde_json::from_value(v.get("merge_conflicts")?.clone()).ok()?;
+    if conflicts.is_empty() {
+        return None;
+    }
+    Some(conflicts)
 }
 
 /// 失敗した omnigraph の出力を Transient / Permanent に分ける。
@@ -242,5 +285,22 @@ mod tests {
         assert_eq!(kind(&e), "Permanent");
         let e = classify_parts("exit status: 2", "", "");
         assert_eq!(kind(&e), "Permanent");
+    }
+
+    #[test]
+    fn parse_merge_conflicts_extracts_409_conflict_entries() {
+        let raw = r#"{"error":"merge conflicts: node type 'Source', entity id 'isbn:4' (divergent_update)","code":"conflict","disposition":{"effects":"none","action":"refresh"},"merge_conflicts":[{"entity_kind":"node","type_name":"Source","entity_id":"isbn:4","kind":"divergent_update","message":"divergent update for id 'isbn:4'"}],"http_status":409}"#;
+        assert_eq!(
+            parse_merge_conflicts(raw),
+            Some(vec![MergeConflict {
+                type_name: "Source".into(),
+                entity_id: "isbn:4".into(),
+                kind: "divergent_update".into(),
+            }])
+        );
+        // 409 以外、code が conflict 以外、空の配列は None
+        assert_eq!(parse_merge_conflicts(&json!({"http_status":500,"code":"conflict","merge_conflicts":[{"type_name":"Source","entity_id":"a","kind":"divergent_update"}]}).to_string()), None);
+        assert_eq!(parse_merge_conflicts(&json!({"http_status":409,"code":"other","merge_conflicts":[{"type_name":"Source","entity_id":"a","kind":"divergent_update"}]}).to_string()), None);
+        assert_eq!(parse_merge_conflicts(&json!({"http_status":409,"code":"conflict","merge_conflicts":[]}).to_string()), None);
     }
 }
