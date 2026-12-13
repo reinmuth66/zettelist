@@ -33,7 +33,7 @@ const BRANCH: &str = "main";
 pub struct Written {
     pub slug: String,
     pub kind: NoteKind,
-    /// 仮の Source を新しく作ったときだけ `Some(id)`。
+    /// 仮の Source を新しく作ったとき、または再実行時に参照先の Source がまだ仮 (slug が空) のとき `Some(id)`。
     pub new_source: Option<String>,
 }
 
@@ -86,7 +86,12 @@ fn find_slot(og: &Omnigraph, note: &NewNote, created_iso: &str) -> Result<Slot, 
             if let Some((created, body)) = existing(og, node, &slug)? {
                 let same_time = want.is_some() && parse_created(&created) == want;
                 if same_time && body == note.body {
-                    return Ok(Slot::Done(Written { slug, kind, new_source: None }));
+                    let new_source = if kind == NoteKind::Literature {
+                        provisional_source_of_literature(og, &slug)?
+                    } else {
+                        None
+                    };
+                    return Ok(Slot::Done(Written { slug, kind, new_source }));
                 }
                 taken = true;
             }
@@ -96,6 +101,22 @@ fn find_slot(og: &Omnigraph, note: &NewNote, created_iso: &str) -> Result<Slot, 
         }
         t += Duration::seconds(1);
     }
+}
+
+/// Literature が参照する Source がまだ仮 (slug が空) なら、その Source の ID を返す。
+fn provisional_source_of_literature(og: &Omnigraph, slug: &str) -> Result<Option<String>, Error> {
+    let rows = og.query(
+        BRANCH,
+        "query q($s: String) { match { $l: Literature { slug: $s } $l cites $src } return { $src.id as id, $src.slug as slug } }",
+        json!({ "s": slug }),
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    if text(row, "slug").is_some() {
+        return Ok(None);
+    }
+    Ok(text(row, "id"))
 }
 
 /// 出典の指定から、Cites の宛先の Source の ID と、新しく作る Source の行 (あれば) を決める。

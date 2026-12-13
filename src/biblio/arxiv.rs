@@ -14,12 +14,28 @@ pub fn url(id: &str) -> String {
 pub fn parse(body: &str) -> Result<Option<Found>, Error> {
     let doc = roxmltree::Document::parse(body)
         .map_err(|e| Error::Permanent(format!("arXiv の応答を読めません: {e}")))?;
+    let total_results = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "totalResults")
+        .and_then(|n| n.text())
+        .and_then(|t| t.trim().parse::<u64>().ok());
+    if total_results == Some(0) {
+        return Ok(None);
+    }
     let Some(entry) = doc
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "entry")
     else {
         return Ok(None);
     };
+    let entry_id = entry
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "id")
+        .and_then(|n| n.text())
+        .unwrap_or_default();
+    if entry_id.contains("/api/errors") {
+        return Ok(None);
+    }
 
     let title = entry
         .children()
@@ -96,5 +112,21 @@ mod tests {
     #[test]
     fn arxiv_invalid_xml_is_permanent_error() {
         assert!(matches!(parse("<feed>"), Err(crate::error::Error::Permanent(_))));
+    }
+
+    #[test]
+    fn arxiv_error_entry_is_none() {
+        let xml = include_str!("../../tests/fixtures/biblio/arxiv_error.xml");
+        assert_eq!(parse(xml).unwrap(), None);
+    }
+
+    #[test]
+    fn arxiv_zero_total_results_is_none() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns="http://www.w3.org/2005/Atom">
+  <opensearch:totalResults>0</opensearch:totalResults>
+  <entry><id>http://arxiv.org/abs/0000.00000</id><title>Ghost</title></entry>
+</feed>"#;
+        assert_eq!(parse(xml).unwrap(), None);
     }
 }

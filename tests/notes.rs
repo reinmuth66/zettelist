@@ -182,10 +182,31 @@ fn replaying_a_literature_note_does_not_duplicate() {
     assert_eq!(a.slug, b.slug);
     assert_eq!(a.kind, b.kind);
     assert_eq!(a.new_source.as_deref(), Some("isbn:9784480068998"));
-    assert_eq!(b.new_source, None);
+    // 出典がまだ仮 (slug が空) なので、再実行でも登録ジョブを積めるよう Some を返す
+    assert_eq!(b.new_source.as_deref(), Some("isbn:9784480068998"));
     assert_eq!(a.kind, NoteKind::Literature);
     assert_eq!(count(&og, "Literature"), 1);
     assert_eq!(sources(&og).len(), 1);
+
+    // 出典が main で登録済み (slug が空でない) になれば、再実行は None
+    og.load(
+        "main",
+        &[json!({
+            "type": "Source",
+            "data": {
+                "id": "isbn:9784480068998",
+                "slug": "example2026",
+                "title": "本",
+                "kind": "book",
+                "input": "978-4-480-06899-8",
+                "provenance": "{}",
+            }
+        })],
+    )
+    .unwrap();
+    let c = write_note(&og, &n).unwrap();
+    assert_eq!(c.slug, a.slug);
+    assert_eq!(c.new_source, None);
 }
 
 #[test]
