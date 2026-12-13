@@ -13,6 +13,7 @@ pub mod queue;
 pub mod review;
 pub mod skill;
 pub mod source_ref;
+pub mod source_slug;
 pub mod tui;
 pub mod worker;
 
