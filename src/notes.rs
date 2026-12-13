@@ -33,6 +33,8 @@ const BRANCH: &str = "main";
 pub struct Written {
     pub slug: String,
     pub kind: NoteKind,
+    /// 仮の Source を新しく作ったとき、または再実行時に参照先の Source がまだ仮 (slug が空) のとき `Some(id)`。
+    pub new_source: Option<String>,
 }
 
 /// `created` (ローカル時刻) から作るスラッグ。
@@ -84,7 +86,12 @@ fn find_slot(og: &Omnigraph, note: &NewNote, created_iso: &str) -> Result<Slot, 
             if let Some((created, body)) = existing(og, node, &slug)? {
                 let same_time = want.is_some() && parse_created(&created) == want;
                 if same_time && body == note.body {
-                    return Ok(Slot::Done(Written { slug, kind }));
+                    let new_source = if kind == NoteKind::Literature {
+                        provisional_source_of_literature(og, &slug)?
+                    } else {
+                        None
+                    };
+                    return Ok(Slot::Done(Written { slug, kind, new_source }));
                 }
                 taken = true;
             }
@@ -94,6 +101,22 @@ fn find_slot(og: &Omnigraph, note: &NewNote, created_iso: &str) -> Result<Slot, 
         }
         t += Duration::seconds(1);
     }
+}
+
+/// Literature が参照する Source がまだ仮 (slug が空) なら、その Source の ID を返す。
+fn provisional_source_of_literature(og: &Omnigraph, slug: &str) -> Result<Option<String>, Error> {
+    let rows = og.query(
+        BRANCH,
+        "query q($s: String) { match { $l: Literature { slug: $s } $l cites $src } return { $src.id as id, $src.slug as slug } }",
+        json!({ "s": slug }),
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    if text(row, "slug").is_some() {
+        return Ok(None);
+    }
+    Ok(text(row, "id"))
 }
 
 /// 出典の指定から、Cites の宛先の Source の ID と、新しく作る Source の行 (あれば) を決める。
@@ -150,6 +173,7 @@ pub fn write_note(og: &Omnigraph, note: &NewNote) -> Result<Written, Error> {
     };
 
     let mut lines = Vec::new();
+    let mut new_source = None;
     let kind = match source {
         None => {
             lines.push(json!({"type":"Fleeting","data":{"slug":slug,"body":note.body,"created":created}}));
@@ -157,7 +181,10 @@ pub fn write_note(og: &Omnigraph, note: &NewNote) -> Result<Written, Error> {
         }
         Some((source_id, provisional)) => {
             // Literature は Cites が必須 (@card(1..1)) なので、同じ load に入れる
-            lines.extend(provisional);
+            if let Some(p) = provisional {
+                lines.push(p);
+                new_source = Some(source_id.clone());
+            }
             lines.push(json!({"type":"Literature","data":{"slug":slug,"body":note.body,"created":created}}));
             let mut data = serde_json::Map::new();
             if let Some(locator) = &note.locator {
@@ -168,7 +195,7 @@ pub fn write_note(og: &Omnigraph, note: &NewNote) -> Result<Written, Error> {
         }
     };
     og.load(BRANCH, &lines)?;
-    Ok(Written { slug, kind })
+    Ok(Written { slug, kind, new_source })
 }
 
 impl NoteKind {

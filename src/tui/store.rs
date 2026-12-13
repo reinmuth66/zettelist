@@ -5,6 +5,7 @@ use crate::ops::{self, Done, WriteOutcome};
 use crate::paths::Paths;
 use crate::queue::{Entry, Queue};
 use crate::review::{self, Decision, HubSummary, Proposal, Rehubbed, ReviewState, Summary};
+use crate::sources::{self, FetchState, Field};
 use crate::Ctx;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -71,6 +72,8 @@ pub trait Store {
     fn decide(&mut self, key: &str, decision: Option<Decision>) -> Result<(), Error>;
     fn rehub(&mut self, key: &str, hub: &str) -> Result<Rehubbed, Error>;
     fn unrehub(&mut self, r: &Rehubbed) -> Result<(), Error>;
+    fn edit_source(&mut self, id: &str, field: Field, value: &str) -> Result<(), Error>;
+    fn fetch_states(&mut self) -> Result<HashMap<String, FetchState>, Error>;
     fn merge(&mut self) -> Result<Done<Summary>, Error>;
     fn failed(&mut self) -> Result<Vec<Entry>, Error>;
     fn retry(&mut self, id: &str) -> Result<Done<()>, Error>;
@@ -505,6 +508,14 @@ impl Store for CtxStore {
         )
     }
 
+    fn edit_source(&mut self, id: &str, field: Field, value: &str) -> Result<(), Error> {
+        sources::edit(&self.ctx.og, &self.ctx.paths.review_lock(), id, field, value)
+    }
+
+    fn fetch_states(&mut self) -> Result<HashMap<String, FetchState>, Error> {
+        sources::fetch_states(&self.ctx.queue)
+    }
+
     fn merge(&mut self) -> Result<Done<Summary>, Error> {
         ops::merge(&self.ctx)
     }
@@ -545,12 +556,15 @@ pub struct FakeStore {
     pub review_state: ReviewState,
     pub notes: HashMap<String, Note>,
     pub hubs: Vec<HubSummary>,
+    pub fetch_states: HashMap<String, FetchState>,
     pub failed: Vec<Entry>,
     pub calls: Vec<String>,
     pub written: Vec<NewNote>,
     pub promoted: Vec<PromotedCall>,
     pub deleted: Vec<Vec<(NoteKind, String)>>,
+    pub source_edits: Vec<(String, Field, String)>,
     pub write_result: Option<Result<Done<WriteOutcome>, Error>>,
+    pub edit_source_result: Option<Result<(), Error>>,
     pub fail_with: Option<Error>,
     pub defer_background: bool,
     pub pending_bg: Vec<BgResult>,
@@ -734,10 +748,58 @@ impl Store for FakeStore {
         Ok(())
     }
 
+    fn edit_source(&mut self, id: &str, field: Field, value: &str) -> Result<(), Error> {
+        self.check_err("edit_source")?;
+        self.source_edits
+            .push((id.to_string(), field, value.to_string()));
+        if let Some(res) = self.edit_source_result.take() {
+            return res;
+        }
+        for p in &mut self.proposals {
+            if let Proposal::Source { row, changed } = p {
+                if row.id == id {
+                    match field {
+                        Field::Title => row.title = value.to_string(),
+                        Field::Author => {
+                            row.author = if value.is_empty() {
+                                None
+                            } else {
+                                Some(value.to_string())
+                            };
+                        }
+                        Field::Year => row.year = value.parse().ok(),
+                        Field::Slug => row.slug = value.to_string(),
+                    }
+                    *changed = true;
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        let mut rest = Vec::new();
+        for p in self.proposals.drain(..) {
+            match p {
+                Proposal::Source { row, changed } => sources.push((changed, row)),
+                other => rest.push(other),
+            }
+        }
+        sources.sort_by(|(cx, rx), (cy, ry)| (!*cx).cmp(&!*cy).then_with(|| rx.id.cmp(&ry.id)));
+        self.proposals = sources
+            .into_iter()
+            .map(|(changed, row)| Proposal::Source { row, changed })
+            .chain(rest)
+            .collect();
+        Ok(())
+    }
+
+    fn fetch_states(&mut self) -> Result<HashMap<String, FetchState>, Error> {
+        self.check_err("fetch_states")?;
+        Ok(self.fetch_states.clone())
+    }
+
     fn merge(&mut self) -> Result<Done<Summary>, Error> {
         self.check_err("merge")?;
         Ok(Done {
-            value: Summary { links: 0, hubs: 0 },
+            value: Summary { links: 0, hubs: 0, sources: 0 },
             queue_warning: None,
             worker_warning: None,
         })
@@ -799,6 +861,12 @@ impl Store for std::rc::Rc<std::cell::RefCell<FakeStore>> {
     fn decide(&mut self, key: &str, decision: Option<Decision>) -> Result<(), Error> { self.borrow_mut().decide(key, decision) }
     fn rehub(&mut self, key: &str, hub: &str) -> Result<Rehubbed, Error> { self.borrow_mut().rehub(key, hub) }
     fn unrehub(&mut self, r: &Rehubbed) -> Result<(), Error> { self.borrow_mut().unrehub(r) }
+    fn edit_source(&mut self, id: &str, field: Field, value: &str) -> Result<(), Error> {
+        self.borrow_mut().edit_source(id, field, value)
+    }
+    fn fetch_states(&mut self) -> Result<HashMap<String, FetchState>, Error> {
+        self.borrow_mut().fetch_states()
+    }
     fn merge(&mut self) -> Result<Done<Summary>, Error> { self.borrow_mut().merge() }
     fn failed(&mut self) -> Result<Vec<Entry>, Error> { self.borrow_mut().failed() }
     fn retry(&mut self, id: &str) -> Result<Done<()>, Error> { self.borrow_mut().retry(id) }
@@ -932,6 +1000,12 @@ mod tests {
         }
         fn rehub(&mut self, key: &str, hub: &str) -> Result<Rehubbed, Error> { self.inner.rehub(key, hub) }
         fn unrehub(&mut self, r: &Rehubbed) -> Result<(), Error> { self.inner.unrehub(r) }
+        fn edit_source(&mut self, id: &str, field: Field, value: &str) -> Result<(), Error> {
+            self.inner.edit_source(id, field, value)
+        }
+        fn fetch_states(&mut self) -> Result<HashMap<String, FetchState>, Error> {
+            self.inner.fetch_states()
+        }
         fn merge(&mut self) -> Result<Done<Summary>, Error> { self.inner.merge() }
         fn failed(&mut self) -> Result<Vec<Entry>, Error> { self.inner.failed() }
         fn retry(&mut self, id: &str) -> Result<Done<()>, Error> { self.inner.retry(id) }

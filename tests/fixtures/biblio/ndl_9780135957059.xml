@@ -1,0 +1,39 @@
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:openSearch="http://a9.com/-/spec/opensearchrss/1.0/" xmlns:dcndl="http://ndl.go.jp/dcndl/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" version="2.0">
+  <channel>
+    <title>9780135957059 - 国立国会図書館サーチ OpenSearch</title>
+    <link>https://ios-v2-prod-eks-alb.ndlsearch.ndl.go.jp/api/opensearch?isbn=9780135957059</link>
+    <description>Search results for isbn=9780135957059</description>
+    <language>ja</language>
+    <openSearch:totalResults>1</openSearch:totalResults>
+    <openSearch:startIndex>1</openSearch:startIndex>
+    <openSearch:itemsPerPage>200</openSearch:itemsPerPage>
+    <item>
+      <title>The pragmatic programmer : your journey to mastery</title>
+      <link>https://ndlsearch.ndl.go.jp/books/R100000136-I1970867909858970134</link>
+      <description><![CDATA[<p>Addison-Wesley,2020,9780135957059<p><ul><li>タイトル：The pragmatic programmer : your journey to mastery</li><li>責任表示：Dave Thomas, Andy Hunt</li></ul>]]></description>
+      <author>Thomas, David,Hunt, Andrew,Dave Thomas, Andy Hunt</author>
+      <category>図書</category>
+      <category>紙</category>
+      <guid isPermaLink="true">https://ndlsearch.ndl.go.jp/books/R100000136-I1970867909858970134</guid>
+      <pubDate>Fri, 25 Sep 2026 11:13:32 +0900</pubDate>
+      <dc:title>The pragmatic programmer : your journey to mastery</dc:title>
+      <dc:creator>Thomas, David</dc:creator>
+      <dc:creator>Hunt, Andrew</dc:creator>
+      <dcndl:edition>20th anniversary ed</dcndl:edition>
+      <dc:publisher>Addison-Wesley</dc:publisher>
+      <dcndl:publicationPlace>US</dcndl:publicationPlace>
+      <dc:date xsi:type="dcterms:W3CDTF">2020</dc:date>
+      <dcterms:issued>c2020</dcterms:issued>
+      <dc:identifier xsi:type="dcndl:ISBN">9780135957059</dc:identifier>
+      <dc:identifier xsi:type="dcndl:ISBN13">9780135957059</dc:identifier>
+      <dc:identifier xsi:type="dcndl:USMARCNO">2019944178</dc:identifier>
+      <dc:identifier xsi:type="dcndl:NIIBibID">BB29601965</dc:identifier>
+      <dc:subject>Computer programming</dc:subject>
+      <dc:subject xsi:type="dcterms:LCC">QA76.6</dc:subject>
+      <dc:description>Includes bibliographical references (p. [289]-291) and index (p. [307]-321)</dc:description>
+      <dc:description>Author on cover: David Thomas, Andrew Hunt</dc:description>
+      <rdfs:seeAlso rdf:resource="https://cir.nii.ac.jp/crid/1970867909858970134"/>
+      <dc:description> 2020</dc:description>
+    </item>
+  </channel>
+</rss>

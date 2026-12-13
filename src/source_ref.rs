@@ -155,7 +155,7 @@ fn parse_known_url(s: &str) -> Option<String> {
 
 /// URL のパスセグメント用にパーセントエンコードする。
 /// RFC 3986 の非予約文字 (英数字と `-._~`) と `/` はそのまま残す。
-fn percent_encode_path(s: &str) -> String {
+pub(crate) fn percent_encode_path(s: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {

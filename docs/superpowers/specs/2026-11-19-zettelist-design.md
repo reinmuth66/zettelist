@@ -319,6 +319,7 @@ inbox:
 | 既存の slug | なし | 登録しない |
 | DOI | Crossref | 姓は `family`。`type` を `kind` に対応表で変換する |
 | arXiv ID | arXiv API | 姓は著者名の最後の語。`kind` は常に `paper` |
+| ISBN (2026-12-13 に変更: 取得元と引く順は `2026-12-13-zettelist-sources-design.md` の「ISBN の取得元」。下の 2 行は変更前) | | |
 | ISBN (国内書) | openBD | 著者の読み (「スズキ, イチロウ」の形) の読点より前を姓とし、カナをローマ字にする。`kind` は常に `book` |
 | ISBN (洋書) | Google Books | 姓は著者名の最後の語。`kind` は常に `book` |
 | URL | ページのメタデータ | `citation_*` のメタタグ、JSON-LD (`author`、`datePublished`)、`og:` / `article:published_time`、`<time>` の順に試す。`kind` はドメインの表で決める (YouTube は `video`、Speaker Deck は `talk`、それ以外は `article`)。閲覧日 `accessed` を付ける |
@@ -424,7 +425,8 @@ adopt_with_reason = ["A"]
 - `similarity` の型
 - Hub の埋め込みの持ち方
 - キー割り当ての設定ファイルの形式 (計画 3 で決定: `[keys.<節>]` (`common`, `inbox`, `review`, `failed`) の下に `<動作の snake_case> = ["..."]` で書く。キーは 1 文字・名前 (`space` `enter` `esc` `tab` `backtab` `up` `down` `left` `right` `backspace`)・`ctrl-<1 文字>`、2 つまでの並びは空白区切り。書いた動作の既定を置き換える)
-- Crossref の `type` と `kind` の対応表、URL のドメインと `kind` の対応表
+- Crossref の `type` と `kind` の対応表、URL のドメインと `kind` の対応表 (計画 4a で決定: Crossref の `type` は `journal-article`・`proceedings-article`・`posted-content`・`report`・`dissertation` を `paper`、`book`・`monograph`・`edited-book`・`reference-book`・`book-chapter` を `book`、その他を `other`。URL のドメインは `youtube.com` (`*.youtube.com` 含む)・`youtu.be` を `video`、`speakerdeck.com` (`*.speakerdeck.com` 含む) を `talk`、その他を `article`)
+- ページのメタデータの読み方 (計画 4a で決定: 題は `meta[name="citation_title"]`・`meta[property="og:title"]`・`<title>` (連続空白を単一スペース化) の順に読み、無ければ書誌なし。著者は `meta[name="citation_author"]`・JSON-LD (`script[type="application/ld+json"]` の `author`)・`meta[name="author"]` の順で全件を `"; "` でつなぎ、先頭の著者から姓を取る (`,` を含めば前、ASCII 英字を含まなければそのまま、それ以外は空白区切りの最後の語)。年は `meta[name="citation_date"]`・`meta[name="citation_publication_date"]`・JSON-LD の `datePublished`・`meta[property="article:published_time"]`・`time[datetime]` の順で最初の連続した 4 桁の数字を取る。サイト名は `meta[property="og:site_name"]`・URL のホスト名 (小文字) の順に取る)
 - ISBN の書誌検索ページの URL (計画 3 で決定: `https://books.google.com/books?vid=ISBN<ISBN>`)
 
 ## 最初の確認の結果 (2026-11-20)

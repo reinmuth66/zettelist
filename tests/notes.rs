@@ -96,7 +96,7 @@ fn unknown_isbn_creates_provisional_source() {
     assert_eq!(src.len(), 1);
     assert_eq!(src[0]["id"], "isbn:9784480068998");
     // slug が "" の行は null 扱いで出ないことがあるので、空か欠けているかを許す
-    assert!(src[0].get("slug").map_or(true, |v| v == ""), "{:?}", src[0]);
+    assert!(src[0].get("slug").is_none_or(|v| v == ""), "{:?}", src[0]);
     assert_eq!(src[0]["kind"], "other");
     assert_eq!(src[0]["title"], "978-4-480-06899-8");
     assert_eq!(src[0]["input"], "978-4-480-06899-8");
@@ -179,10 +179,34 @@ fn replaying_a_literature_note_does_not_duplicate() {
     let n = note("引用", Some("978-4-480-06899-8"), Some("p.1"), at_ten());
     let a = write_note(&og, &n).unwrap();
     let b = write_note(&og, &n).unwrap();
-    assert_eq!(a, b);
+    assert_eq!(a.slug, b.slug);
+    assert_eq!(a.kind, b.kind);
+    assert_eq!(a.new_source.as_deref(), Some("isbn:9784480068998"));
+    // 出典がまだ仮 (slug が空) なので、再実行でも登録ジョブを積めるよう Some を返す
+    assert_eq!(b.new_source.as_deref(), Some("isbn:9784480068998"));
     assert_eq!(a.kind, NoteKind::Literature);
     assert_eq!(count(&og, "Literature"), 1);
     assert_eq!(sources(&og).len(), 1);
+
+    // 出典が main で登録済み (slug が空でない) になれば、再実行は None
+    og.load(
+        "main",
+        &[json!({
+            "type": "Source",
+            "data": {
+                "id": "isbn:9784480068998",
+                "slug": "example2026",
+                "title": "本",
+                "kind": "book",
+                "input": "978-4-480-06899-8",
+                "provenance": "{}",
+            }
+        })],
+    )
+    .unwrap();
+    let c = write_note(&og, &n).unwrap();
+    assert_eq!(c.slug, a.slug);
+    assert_eq!(c.new_source, None);
 }
 
 #[test]

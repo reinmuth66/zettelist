@@ -53,10 +53,16 @@ pub fn write_with(og: &Omnigraph, queue: &Queue, paths: &Paths, note: NewNote) -
     match write_note(og, &note) {
         Ok(written) => {
             // 保存は済んでいるので、後処理の失敗では失敗にしない
-            let queue_warning = queue
-                .push(Job::Embed { kind: written.kind, slug: written.slug.clone() })
-                .err()
-                .map(|e| format!("failed to queue the embedding: {e}"));
+            let mut warnings = Vec::new();
+            if let Err(e) = queue.push(Job::Embed { kind: written.kind, slug: written.slug.clone() }) {
+                warnings.push(format!("failed to queue the embedding: {e}"));
+            }
+            if let Some(id) = written.new_source {
+                if let Err(e) = queue.push(Job::RegisterSource { id }) {
+                    warnings.push(format!("failed to queue source registration: {e}"));
+                }
+            }
+            let queue_warning = if warnings.is_empty() { None } else { Some(warnings.join("; ")) };
             let worker_warning = start_worker_at(paths);
             Ok(Done { value: WriteOutcome::Saved(written.slug), queue_warning, worker_warning })
         }
@@ -110,6 +116,26 @@ pub fn retry_all(ctx: &Ctx) -> Result<Done<usize>, Error> {
     ctx.queue.retry_all_failed()?;
     let worker_warning = start_worker(ctx);
     Ok(Done { value: count, queue_warning: None, worker_warning })
+}
+
+/// 仮の Source (slug が空) のうち、まだ待ち行列にも失敗一覧にも無いものに登録ジョブを積む。
+pub fn register_sources(ctx: &Ctx) -> Result<Done<usize>, Error> {
+    let ids = crate::sources::provisional_ids(&ctx.og)?;
+    let mut existing = HashSet::new();
+    for entry in ctx.queue.pending()?.into_iter().chain(ctx.queue.failed()?) {
+        if let Job::RegisterSource { id } = entry.job {
+            existing.insert(id);
+        }
+    }
+    let mut queued = 0;
+    for id in ids {
+        if !existing.contains(&id) {
+            ctx.queue.push(Job::RegisterSource { id })?;
+            queued += 1;
+        }
+    }
+    let worker_warning = if queued > 0 { start_worker(ctx) } else { None };
+    Ok(Done { value: queued, queue_warning: None, worker_warning })
 }
 
 /// inbox に出す近いノートの上限

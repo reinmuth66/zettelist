@@ -1,0 +1,64 @@
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:openSearch="http://a9.com/-/spec/opensearchrss/1.0/" xmlns:dcndl="http://ndl.go.jp/dcndl/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" version="2.0">
+  <channel>
+    <title>9780393354324 - 国立国会図書館サーチ OpenSearch</title>
+    <link>https://ios-v2-prod-eks-alb.ndlsearch.ndl.go.jp/api/opensearch?isbn=9780393354324</link>
+    <description>Search results for isbn=9780393354324</description>
+    <language>ja</language>
+    <openSearch:totalResults>2</openSearch:totalResults>
+    <openSearch:startIndex>1</openSearch:startIndex>
+    <openSearch:itemsPerPage>200</openSearch:itemsPerPage>
+    <item>
+      <title>Guns, germs, and steel　：　The fates of human societies</title>
+      <link>https://ndlsearch.ndl.go.jp/books/R100000001-I01211008001644148</link>
+      <description><![CDATA[<p>W.W. Norton & Company,2017,978-0-393-35432-4<p><ul><li>タイトル：Guns, germs, and steel　：　The fates of human societies</li><li>タイトル（読み）：ガンズ ジャームズ アンド スティール　フェイツ オブ ヒューマン ソサイアティーズ</li><li>責任表示：Jared Diamond／著</li><li>NDC(9)：204</li></ul>]]></description>
+      <author>Diamond Jared,Jared Diamond／著</author>
+      <category>図書</category>
+      <category>紙</category>
+      <guid isPermaLink="true">https://ndlsearch.ndl.go.jp/books/R100000001-I01211008001644148</guid>
+      <pubDate>Wed, 12 Jan 2022 20:50:24 +0900</pubDate>
+      <dc:title>Guns, germs, and steel　：　The fates of human societies</dc:title>
+      <dcndl:titleTranscription>ガンズ ジャームズ アンド スティール　フェイツ オブ ヒューマン ソサイアティーズ</dcndl:titleTranscription>
+      <dc:creator>Diamond Jared</dc:creator>
+      <dcndl:creatorTranscription>ダイアモンド ジャレド</dcndl:creatorTranscription>
+      <dc:publisher>W.W. Norton &amp; Company</dc:publisher>
+      <dc:date xsi:type="dcterms:W3CDTF">2017</dc:date>
+      <dcterms:issued>2017</dcterms:issued>
+      <dcndl:price>￥３４９０</dcndl:price>
+      <dc:extent>494p., [32]p. of plates : ill., maps</dc:extent>
+      <dc:identifier xsi:type="dcndl:ISBN">978-0-393-35432-4</dc:identifier>
+      <dc:subject>歴史</dc:subject>
+      <dc:subject xsi:type="dcndl:NDC9">204</dc:subject>
+      <dc:description>Index: p477-494</dc:description>
+      <dc:description>日本語訳は『銃・病原菌・鉄　一万三〇〇〇年にわたる人類史の謎』(倉骨 彰／訳、草思社、2000.10)。</dc:description>
+      <rdfs:seeAlso rdf:resource="https://www.library.city.sapporo.jp/licsxp-opac/WOpacMsgNewListToTifTilDetailAction.do?tilcod=1008001644148"/>
+      <dc:description> 2017</dc:description>
+    </item>
+    <item>
+      <title>Guns, germs, and steel : the fates of human societies</title>
+      <link>https://ndlsearch.ndl.go.jp/books/R100000136-I1971430859800754432</link>
+      <description><![CDATA[<p>: pbk,W.W. Norton,2017,9780393354324<p><ul><li>タイトル：Guns, germs, and steel : the fates of human societies</li><li>責任表示：Jared Diamond</li></ul>]]></description>
+      <author>Diamond, Jared M.,Jared Diamond</author>
+      <category>図書</category>
+      <category>紙</category>
+      <guid isPermaLink="true">https://ndlsearch.ndl.go.jp/books/R100000136-I1971430859800754432</guid>
+      <pubDate>Fri, 25 Sep 2026 11:13:32 +0900</pubDate>
+      <dc:title>Guns, germs, and steel : the fates of human societies</dc:title>
+      <dc:creator>Diamond, Jared M.</dc:creator>
+      <dcndl:volume>: pbk</dcndl:volume>
+      <dcndl:edition>20th anniversary ed</dcndl:edition>
+      <dc:publisher>W.W. Norton</dc:publisher>
+      <dcndl:publicationPlace>US</dcndl:publicationPlace>
+      <dc:date xsi:type="dcterms:W3CDTF">2017</dc:date>
+      <dcterms:issued>c2017</dcterms:issued>
+      <dc:identifier xsi:type="dcndl:ISBN">9780393354324</dc:identifier>
+      <dc:identifier xsi:type="dcndl:ISBN13">9780393354324</dc:identifier>
+      <dc:identifier xsi:type="dcndl:USMARCNO">2017301130</dc:identifier>
+      <dc:identifier xsi:type="dcndl:NIIBibID">BB25857118</dc:identifier>
+      <dc:subject>Social evolution</dc:subject>
+      <dc:subject xsi:type="dcterms:LCC">HM206</dc:subject>
+      <dc:description>LCCN ON CIP: 96037068</dc:description>
+      <rdfs:seeAlso rdf:resource="https://cir.nii.ac.jp/crid/1971430859800754432"/>
+      <dc:description> 2017</dc:description>
+    </item>
+  </channel>
+</rss>
