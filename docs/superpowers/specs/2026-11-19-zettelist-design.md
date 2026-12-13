@@ -319,6 +319,7 @@ inbox:
 | 既存の slug | なし | 登録しない |
 | DOI | Crossref | 姓は `family`。`type` を `kind` に対応表で変換する |
 | arXiv ID | arXiv API | 姓は著者名の最後の語。`kind` は常に `paper` |
+| ISBN (2026-12-13 に変更: 取得元と引く順は `2026-12-13-zettelist-sources-design.md` の「ISBN の取得元」。下の 2 行は変更前) | | |
 | ISBN (国内書) | openBD | 著者の読み (「スズキ, イチロウ」の形) の読点より前を姓とし、カナをローマ字にする。`kind` は常に `book` |
 | ISBN (洋書) | Google Books | 姓は著者名の最後の語。`kind` は常に `book` |
 | URL | ページのメタデータ | `citation_*` のメタタグ、JSON-LD (`author`、`datePublished`)、`og:` / `article:published_time`、`<time>` の順に試す。`kind` はドメインの表で決める (YouTube は `video`、Speaker Deck は `talk`、それ以外は `article`)。閲覧日 `accessed` を付ける |
