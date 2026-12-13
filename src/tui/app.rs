@@ -1412,6 +1412,13 @@ impl App {
                     Ok(()) => {
                         self.source_edit = None;
                         self.reload_review();
+                        if let Some(pos) = self
+                            .proposals
+                            .iter()
+                            .position(|p| matches!(p, Proposal::Source { row, .. } if row.id == id))
+                        {
+                            self.review_cursor = pos;
+                        }
                     }
                     Err(Error::Invalid(msg)) => {
                         self.set_error(msg);
@@ -3454,6 +3461,49 @@ mod tests {
             ))
         );
         assert!(st.calls.iter().any(|c| c == "proposals"));
+        assert!(!st.calls.iter().any(|c| c == "decide"));
+        assert!(app.current_decision().is_none());
+    }
+
+    #[test]
+    fn change_on_source_keeps_cursor_on_edited_source_when_order_changes() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = FakeStore::default();
+        raw.proposals = vec![
+            source_proposal("isbn:9780000000001", "", false),
+            source_proposal("isbn:9780000000002", "", false),
+        ];
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        app.on_key(key('r'));
+
+        // 2 件目 (未取得・changed == false) に移動
+        app.on_key(key('n'));
+        assert_eq!(app.review_cursor(), 1);
+        store.borrow_mut().calls.clear();
+
+        // c → title を編集して Enter (changed == true になりリスト先頭へ移動する)
+        app.on_key(key('c'));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "Edited Title");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(app.source_edit().is_none());
+        assert_eq!(app.review_cursor(), 0);
+        match app.current_proposal() {
+            Some(Proposal::Source { row, changed }) => {
+                assert_eq!(row.id, "isbn:9780000000002");
+                assert_eq!(row.title, "Edited Title");
+                assert!(*changed);
+            }
+            other => panic!("expected edited source proposal, got {other:?}"),
+        }
+        // 編集が通ったあとに判断は付かない
+        assert!(!store.borrow().calls.iter().any(|c| c == "decide"));
+        assert!(app.current_decision().is_none());
     }
 
     #[test]

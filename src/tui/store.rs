@@ -755,6 +755,39 @@ impl Store for FakeStore {
         if let Some(res) = self.edit_source_result.take() {
             return res;
         }
+        for p in &mut self.proposals {
+            if let Proposal::Source { row, changed } = p {
+                if row.id == id {
+                    match field {
+                        Field::Title => row.title = value.to_string(),
+                        Field::Author => {
+                            row.author = if value.is_empty() {
+                                None
+                            } else {
+                                Some(value.to_string())
+                            };
+                        }
+                        Field::Year => row.year = value.parse().ok(),
+                        Field::Slug => row.slug = value.to_string(),
+                    }
+                    *changed = true;
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        let mut rest = Vec::new();
+        for p in self.proposals.drain(..) {
+            match p {
+                Proposal::Source { row, changed } => sources.push((changed, row)),
+                other => rest.push(other),
+            }
+        }
+        sources.sort_by(|(cx, rx), (cy, ry)| (!*cx).cmp(&!*cy).then_with(|| rx.id.cmp(&ry.id)));
+        self.proposals = sources
+            .into_iter()
+            .map(|(changed, row)| Proposal::Source { row, changed })
+            .chain(rest)
+            .collect();
         Ok(())
     }
 
