@@ -96,7 +96,7 @@ fn unknown_isbn_creates_provisional_source() {
     assert_eq!(src.len(), 1);
     assert_eq!(src[0]["id"], "isbn:9784480068998");
     // slug が "" の行は null 扱いで出ないことがあるので、空か欠けているかを許す
-    assert!(src[0].get("slug").map_or(true, |v| v == ""), "{:?}", src[0]);
+    assert!(src[0].get("slug").is_none_or(|v| v == ""), "{:?}", src[0]);
     assert_eq!(src[0]["kind"], "other");
     assert_eq!(src[0]["title"], "978-4-480-06899-8");
     assert_eq!(src[0]["input"], "978-4-480-06899-8");

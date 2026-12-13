@@ -1764,15 +1764,17 @@ mod tests {
 
     #[test]
     fn source_proposal_shows_fields_with_their_origin() {
-        let mut store = FakeStore::default();
-        store.proposals = vec![Proposal::Source {
-            row: sample_source_row(
-                "isbn:9784774142043",
-                "yamamoto2010",
-                r#"{"title":"NDL","author":"NDL","year":"NDL","slug":"rule*"}"#,
-            ),
-            changed: true,
-        }];
+        let store = FakeStore {
+            proposals: vec![Proposal::Source {
+                row: sample_source_row(
+                    "isbn:9784774142043",
+                    "yamamoto2010",
+                    r#"{"title":"NDL","author":"NDL","year":"NDL","slug":"rule*"}"#,
+                ),
+                changed: true,
+            }],
+            ..Default::default()
+        };
         let mut app = App::new(Box::new(store), settings());
         app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
 
@@ -1794,21 +1796,23 @@ mod tests {
     fn unchanged_source_shows_fetch_state() {
         use crate::sources::FetchState;
 
-        let mut store = FakeStore::default();
-        store.proposals = vec![
-            Proposal::Source {
-                row: sample_source_row("isbn:9784774142043", "", "{}"),
-                changed: false,
-            },
-            Proposal::Source {
-                row: sample_source_row("doi:10.1234/fetching", "", "{}"),
-                changed: false,
-            },
-            Proposal::Source {
-                row: sample_source_row("url:https://example.com", "", "{}"),
-                changed: false,
-            },
-        ];
+        let mut store = FakeStore {
+            proposals: vec![
+                Proposal::Source {
+                    row: sample_source_row("isbn:9784774142043", "", "{}"),
+                    changed: false,
+                },
+                Proposal::Source {
+                    row: sample_source_row("doi:10.1234/fetching", "", "{}"),
+                    changed: false,
+                },
+                Proposal::Source {
+                    row: sample_source_row("url:https://example.com", "", "{}"),
+                    changed: false,
+                },
+            ],
+            ..Default::default()
+        };
         store
             .fetch_states
             .insert("isbn:9784774142043".to_string(), FetchState::Failed);
@@ -1833,15 +1837,17 @@ mod tests {
 
     #[test]
     fn help_on_source_proposal_lists_source_keys() {
-        let mut store = FakeStore::default();
-        store.proposals = vec![Proposal::Source {
-            row: sample_source_row(
-                "isbn:9784774142043",
-                "yamamoto2010",
-                r#"{"title":"NDL","slug":"rule"}"#,
-            ),
-            changed: true,
-        }];
+        let store = FakeStore {
+            proposals: vec![Proposal::Source {
+                row: sample_source_row(
+                    "isbn:9784774142043",
+                    "yamamoto2010",
+                    r#"{"title":"NDL","slug":"rule"}"#,
+                ),
+                changed: true,
+            }],
+            ..Default::default()
+        };
         let mut app = App::new(Box::new(store), settings());
         app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
         app.on_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));

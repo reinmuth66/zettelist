@@ -67,3 +67,19 @@
 
 - `ureq` 3.5 の `rustls` の機能 (ring と webpki-roots) で、openBD に https でつながった。追加のシステムライブラリは要らない
 - `wana_kana` 5.0.1 の `to_romaji`: `ヤマモト` は `yamamoto`、`サトウ` は `satou`、`オオノ` は `oono`、`シュンイチロウ` は `shun'ichirou`、`キッカワ` は `kikkawa`。長音は母音を重ねて書く
+
+## 計画 4a の仕上げの確認 (2026-12-13、本物の API)
+
+`nix build` で作った `zl` を、使い捨てのサーバー (127.0.0.1:8093、`spike/check4.sh` と同じ立て方) に向けて動かした。Google Books のキーはなし。
+
+| 書いたもの | 出典の提案の slug | 題 |
+|---|---|---|
+| `zl -s 9784774142043 "メモ"` | `yamamoto2010` | Webを支える技術 : HTTP、URI、HTML、そしてREST (NDL) |
+| `zl -s 10.1145/3290605.3300233 "メモ"` | `amershi2019` | Guidelines for Human-AI Interaction |
+| `zl -s https://arxiv.org/abs/1706.03762 "メモ"` | `vaswani2017` | Attention Is All You Need |
+| `zl -s https://blog.rust-lang.org/2026/11/27/Rust-1.100.1/ "メモ"` | `blogrustlangorg2026` | Announcing Rust 1.100.1 \| Rust Blog (著者も日付もないので、サイト名と閲覧日の年) |
+
+- `zl --worker` で 4 件とも取れ、失敗はなかった
+- `--adopt source:isbn:9784774142043` のあと `--merge --yes` で `Merged (1 sources, 0 links, 0 hubs)`。main のその Source は `yamamoto2010`、`provenance` は `{"author":"NDL","kind":"rule","slug":"rule","title":"NDL","year":"NDL"}`。未判断の 3 件は review に残った
+- `--reject source:doi:...` は `sources cannot be rejected` で終了コード 2
+- TUI の実画面は確かめていない (手元に tmux がなく、端末を自動で操作できなかった)。描画はテスト (`TestBackend`) で確かめている

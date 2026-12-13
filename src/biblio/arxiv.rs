@@ -38,7 +38,7 @@ pub fn parse(body: &str) -> Result<Option<Found>, Error> {
             a.children()
                 .find(|c| c.is_element() && c.tag_name().name() == "name")
                 .and_then(|c| c.text())
-                .map(|t| collapse_whitespace(t))
+                .map(collapse_whitespace)
                 .filter(|t| !t.is_empty())
         })
         .collect();

@@ -3374,8 +3374,10 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        let mut raw = FakeStore::default();
-        raw.proposals = vec![source_proposal("isbn:9784774142043", "", true)];
+        let raw = FakeStore {
+            proposals: vec![source_proposal("isbn:9784774142043", "", true)],
+            ..Default::default()
+        };
         let store = Rc::new(RefCell::new(raw));
         let mut app = App::new(Box::new(Rc::clone(&store)), settings());
         app.on_key(key('r'));
@@ -3391,8 +3393,10 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        let mut raw = FakeStore::default();
-        raw.proposals = vec![source_proposal("isbn:9784774142043", "yamamoto2010", true)];
+        let raw = FakeStore {
+            proposals: vec![source_proposal("isbn:9784774142043", "yamamoto2010", true)],
+            ..Default::default()
+        };
         let store = Rc::new(RefCell::new(raw));
         let mut app = App::new(Box::new(Rc::clone(&store)), settings());
         app.on_key(key('r'));
@@ -3413,8 +3417,10 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        let mut raw = FakeStore::default();
-        raw.proposals = vec![source_proposal("isbn:9784774142043", "yamamoto2010", true)];
+        let raw = FakeStore {
+            proposals: vec![source_proposal("isbn:9784774142043", "yamamoto2010", true)],
+            ..Default::default()
+        };
         let store = Rc::new(RefCell::new(raw));
         let mut app = App::new(Box::new(Rc::clone(&store)), settings());
         app.on_key(key('r'));
@@ -3470,11 +3476,13 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        let mut raw = FakeStore::default();
-        raw.proposals = vec![
-            source_proposal("isbn:9780000000001", "", false),
-            source_proposal("isbn:9780000000002", "", false),
-        ];
+        let raw = FakeStore {
+            proposals: vec![
+                source_proposal("isbn:9780000000001", "", false),
+                source_proposal("isbn:9780000000002", "", false),
+            ],
+            ..Default::default()
+        };
         let store = Rc::new(RefCell::new(raw));
         let mut app = App::new(Box::new(Rc::clone(&store)), settings());
         app.on_key(key('r'));
@@ -3508,8 +3516,10 @@ mod tests {
 
     #[test]
     fn open_source_on_review_opens_source_url() {
-        let mut store = FakeStore::default();
-        store.proposals = vec![source_proposal("isbn:9784774142043", "yamamoto2010", true)];
+        let store = FakeStore {
+            proposals: vec![source_proposal("isbn:9784774142043", "yamamoto2010", true)],
+            ..Default::default()
+        };
         let mut app = App::new(Box::new(store), settings());
         app.on_key(key('r'));
 

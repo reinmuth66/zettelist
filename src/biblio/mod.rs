@@ -204,10 +204,11 @@ mod tests {
     use std::sync::Mutex;
 
     type Responder = Box<dyn Fn() -> Result<Option<String>, Error> + Send + Sync>;
+    type CallLog = Mutex<Vec<(String, Vec<(String, String)>)>>;
 
     struct FakeFetch {
         routes: Vec<(String, Responder)>,
-        calls: Mutex<Vec<(String, Vec<(String, String)>)>>,
+        calls: CallLog,
     }
 
     impl FakeFetch {

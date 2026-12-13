@@ -425,7 +425,7 @@ adopt_with_reason = ["A"]
 - `similarity` の型
 - Hub の埋め込みの持ち方
 - キー割り当ての設定ファイルの形式 (計画 3 で決定: `[keys.<節>]` (`common`, `inbox`, `review`, `failed`) の下に `<動作の snake_case> = ["..."]` で書く。キーは 1 文字・名前 (`space` `enter` `esc` `tab` `backtab` `up` `down` `left` `right` `backspace`)・`ctrl-<1 文字>`、2 つまでの並びは空白区切り。書いた動作の既定を置き換える)
-- Crossref の `type` と `kind` の対応表、URL のドメインと `kind` の対応表
+- Crossref の `type` と `kind` の対応表、URL のドメインと `kind` の対応表 (計画 4a で決定: Crossref の `type` は `journal-article`・`proceedings-article`・`posted-content`・`report`・`dissertation` を `paper`、`book`・`monograph`・`edited-book`・`reference-book`・`book-chapter` を `book`、その他を `other`。URL のドメインは `youtube.com` (`*.youtube.com` 含む)・`youtu.be` を `video`、`speakerdeck.com` (`*.speakerdeck.com` 含む) を `talk`、その他を `article`)
 - ISBN の書誌検索ページの URL (計画 3 で決定: `https://books.google.com/books?vid=ISBN<ISBN>`)
 
 ## 最初の確認の結果 (2026-11-20)
