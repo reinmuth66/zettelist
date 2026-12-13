@@ -4,6 +4,7 @@ use crate::ops::{Done, WriteOutcome};
 use crate::queue::Entry;
 use crate::review::{Decision, HubSummary, Proposal, Rehubbed};
 use crate::source_ref::{kind_hint, source_url};
+use crate::sources::{FetchState, Field};
 use crate::tui::draft;
 use crate::tui::input::LineInput;
 use crate::tui::keys::{Action, Keymap, Resolved, Screen};
@@ -113,6 +114,26 @@ pub struct HubPicker {
     pub cursor: usize,
 }
 
+pub struct SourceFieldPicker {
+    pub fields: [Field; 4],
+    pub cursor: usize,
+}
+
+impl SourceFieldPicker {
+    fn new() -> Self {
+        Self {
+            fields: [Field::Title, Field::Author, Field::Year, Field::Slug],
+            cursor: 0,
+        }
+    }
+}
+
+pub struct SourceEdit {
+    pub id: String,
+    pub field: Field,
+    pub input: LineInput,
+}
+
 enum ReviewEdit {
     Decide {
         cursor: usize,
@@ -162,10 +183,13 @@ pub struct App {
     /// 保存が終わったら終える
     quit_pending: bool,
     hubs: Vec<HubSummary>,
+    fetch_states: HashMap<String, FetchState>,
     review_undo: Vec<ReviewEdit>,
     review_redo: Vec<ReviewEdit>,
     review_reason: Option<LineInput>,
     hub_picker: Option<HubPicker>,
+    source_field_picker: Option<SourceFieldPicker>,
+    source_edit: Option<SourceEdit>,
     confirm_merge: bool,
     failed: Vec<Entry>,
     failed_cursor: usize,
@@ -208,10 +232,13 @@ impl App {
             failed_writes: VecDeque::new(),
             quit_pending: false,
             hubs: Vec::new(),
+            fetch_states: HashMap::new(),
             review_undo: Vec::new(),
             review_redo: Vec::new(),
             review_reason: None,
             hub_picker: None,
+            source_field_picker: None,
+            source_edit: None,
             confirm_merge: false,
             failed: Vec::new(),
             failed_cursor: 0,
@@ -420,6 +447,8 @@ impl App {
             && self.confirm_delete.is_none()
             && !self.show_help
             && self.hub_picker.is_none()
+            && self.source_field_picker.is_none()
+            && self.source_edit.is_none()
             && self.review_reason.is_none()
             && !self.confirm_merge
             && self.confirm_discard.is_none()
@@ -562,6 +591,14 @@ impl App {
             self.handle_hub_picker_key(key);
             return None;
         }
+        if self.source_field_picker.is_some() {
+            self.handle_source_field_picker_key(key);
+            return None;
+        }
+        if self.source_edit.is_some() {
+            self.handle_source_edit_key(key);
+            return None;
+        }
         if self.confirm_merge {
             self.handle_confirm_merge_key(key);
             return None;
@@ -601,13 +638,16 @@ impl App {
         }
         if let Some(input) = self.review_reason.as_mut() {
             input.insert_str(text);
+            return;
+        }
+        if let Some(edit) = self.source_edit.as_mut() {
+            edit.input.insert_str(text);
         }
     }
 
     fn handle_action(&mut self, action: Action) -> Option<Effect> {
         if self.screen == Screen::Review {
-            self.handle_review_action(action);
-            return None;
+            return self.handle_review_action(action);
         }
         if self.screen == Screen::Failed {
             self.handle_failed_action(action);
@@ -700,6 +740,8 @@ impl App {
                 self.review_redo.clear();
                 self.review_reason = None;
                 self.hub_picker = None;
+                self.source_field_picker = None;
+                self.source_edit = None;
                 self.confirm_merge = false;
                 self.reload_review();
             }
@@ -854,17 +896,33 @@ impl App {
         self.review_decisions.get(&prop.key())
     }
 
-    pub fn review_counts(&self) -> (usize, usize) {
+    pub fn review_counts(&self) -> (usize, usize, usize) {
         let mut links = 0;
         let mut hubs = 0;
+        let mut sources = 0;
         for p in &self.proposals {
             match p {
-                Proposal::Source { .. } => {}
+                Proposal::Source { .. } => sources += 1,
                 Proposal::Link { .. } => links += 1,
                 Proposal::Hub { .. } => hubs += 1,
             }
         }
-        (links, hubs)
+        (links, hubs, sources)
+    }
+
+    pub fn source_fetch_state(&self, id: &str) -> FetchState {
+        self.fetch_states
+            .get(id)
+            .copied()
+            .unwrap_or(FetchState::NotFetched)
+    }
+
+    pub fn source_field_picker(&self) -> Option<&SourceFieldPicker> {
+        self.source_field_picker.as_ref()
+    }
+
+    pub fn source_edit(&self) -> Option<&SourceEdit> {
+        self.source_edit.as_ref()
     }
 
     pub fn review_note(&self, slug: &str) -> Option<&Note> {
@@ -927,6 +985,10 @@ impl App {
         }
         match self.store.hubs() {
             Ok(hubs) => self.hubs = hubs,
+            Err(e) => self.record_error(e.to_string()),
+        }
+        match self.store.fetch_states() {
+            Ok(states) => self.fetch_states = states,
             Err(e) => self.record_error(e.to_string()),
         }
         self.ensure_review_notes();
@@ -995,21 +1057,21 @@ impl App {
             .request_review_note(self.review_generation, slug, urgent);
     }
 
-    fn handle_review_action(&mut self, action: Action) {
+    fn handle_review_action(&mut self, action: Action) -> Option<Effect> {
         match action {
             Action::Quit | Action::Back => {
                 self.return_to_inbox();
-                return;
+                return None;
             }
             Action::Help => {
                 self.show_help = !self.show_help;
-                return;
+                return None;
             }
             _ => {}
         }
 
         if self.proposals.is_empty() {
-            return;
+            return None;
         }
 
         match action {
@@ -1034,6 +1096,12 @@ impl App {
                 self.detail_scroll.set(self.detail_scroll.get().saturating_sub(5));
             }
             Action::Adopt => {
+                if let Some(Proposal::Source { row, .. }) = self.current_proposal() {
+                    if row.slug.is_empty() {
+                        self.set_error("Set a slug before adopting (c)");
+                        return None;
+                    }
+                }
                 self.apply_review_decision(Decision::Adopt { reason: None });
             }
             Action::AdoptWithReason => {
@@ -1043,10 +1111,13 @@ impl App {
                 }
             }
             Action::Reject => {
+                if matches!(self.current_proposal(), Some(Proposal::Source { .. })) {
+                    return None;
+                }
                 self.apply_review_decision(Decision::Reject);
             }
-            Action::Change => {
-                if let Some(Proposal::Hub { hub, .. }) = self.current_proposal() {
+            Action::Change => match self.current_proposal() {
+                Some(Proposal::Hub { hub, .. }) => {
                     let hubs = self
                         .hubs
                         .iter()
@@ -1055,6 +1126,18 @@ impl App {
                         .collect();
                     self.pending_key = None;
                     self.hub_picker = Some(HubPicker { hubs, cursor: 0 });
+                }
+                Some(Proposal::Source { .. }) => {
+                    self.pending_key = None;
+                    self.source_field_picker = Some(SourceFieldPicker::new());
+                }
+                _ => {}
+            },
+            Action::OpenSource => {
+                if let Some(Proposal::Source { row, .. }) = self.current_proposal() {
+                    if let Some(url) = source_url(&row.id) {
+                        return Some(Effect::Open(url));
+                    }
                 }
             }
             Action::Undo => self.undo_review(),
@@ -1065,6 +1148,7 @@ impl App {
             }
             _ => {}
         }
+        None
     }
 
     fn apply_review_decision(&mut self, decision: Decision) {
@@ -1265,6 +1349,83 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_source_field_picker_key(&mut self, key: KeyEvent) {
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => {
+                self.source_field_picker = None;
+            }
+            (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => {
+                if let Some(p) = self.source_field_picker.as_mut() {
+                    if p.cursor + 1 < p.fields.len() {
+                        p.cursor += 1;
+                    }
+                }
+            }
+            (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => {
+                if let Some(p) = self.source_field_picker.as_mut() {
+                    if p.cursor > 0 {
+                        p.cursor -= 1;
+                    }
+                }
+            }
+            (KeyCode::Enter, _) => {
+                let Some(picker) = self.source_field_picker.take() else {
+                    return;
+                };
+                let field = picker.fields[picker.cursor];
+                let Some(Proposal::Source { row, .. }) = self.current_proposal() else {
+                    return;
+                };
+                let current = match field {
+                    Field::Title => row.title.clone(),
+                    Field::Author => row.author.clone().unwrap_or_default(),
+                    Field::Year => row.year.map(|y| y.to_string()).unwrap_or_default(),
+                    Field::Slug => row.slug.clone(),
+                };
+                self.source_edit = Some(SourceEdit {
+                    id: row.id.clone(),
+                    field,
+                    input: LineInput::new(&current),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_source_edit_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.source_edit = None;
+            }
+            KeyCode::Enter => {
+                let Some((id, field, value)) = self
+                    .source_edit
+                    .as_ref()
+                    .map(|e| (e.id.clone(), e.field, e.input.text().to_string()))
+                else {
+                    return;
+                };
+                match self.store.edit_source(&id, field, &value) {
+                    Ok(()) => {
+                        self.source_edit = None;
+                        self.reload_review();
+                    }
+                    Err(Error::Invalid(msg)) => {
+                        self.set_error(msg);
+                    }
+                    Err(other) => {
+                        self.set_error(other.to_string());
+                    }
+                }
+            }
+            _ => {
+                if let Some(edit) = self.source_edit.as_mut() {
+                    edit.input.handle(key);
+                }
+            }
         }
     }
 
@@ -1752,13 +1913,28 @@ impl App {
                             out.push((k, "Adopt with a reason"));
                         }
                     }
-                    if let Some(k) = label(Action::Reject) {
-                        out.push((k, "Reject and go to the next"));
-                    }
-                    if matches!(prop, Proposal::Hub { .. }) {
-                        if let Some(k) = label(Action::Change) {
-                            out.push((k, "Choose another hub"));
+                    if !matches!(prop, Proposal::Source { .. }) {
+                        if let Some(k) = label(Action::Reject) {
+                            out.push((k, "Reject and go to the next"));
                         }
+                    }
+                    match prop {
+                        Proposal::Hub { .. } => {
+                            if let Some(k) = label(Action::Change) {
+                                out.push((k, "Choose another hub"));
+                            }
+                        }
+                        Proposal::Source { row, .. } => {
+                            if let Some(k) = label(Action::Change) {
+                                out.push((k, "Edit a field"));
+                            }
+                            if source_url(&row.id).is_some() {
+                                if let Some(k) = label(Action::OpenSource) {
+                                    out.push((k, "Open the source page"));
+                                }
+                            }
+                        }
+                        Proposal::Link { .. } => {}
                     }
                     if let (Some(n), Some(p)) = (label(Action::Next), label(Action::Prev)) {
                         out.push((format!("{n} / {p}"), "Next / previous without deciding"));
@@ -3166,5 +3342,132 @@ mod tests {
         assert_eq!(app.inbox().len(), 3);
         assert_eq!(app.message(), Some("reload boom"));
         assert_eq!(app.message_kind(), Some(MessageKind::Error));
+    }
+
+    fn source_proposal(id: &str, slug: &str, changed: bool) -> Proposal {
+        Proposal::Source {
+            row: crate::sources::SourceRow {
+                id: id.to_string(),
+                slug: slug.to_string(),
+                title: "Webを支える技術".to_string(),
+                author: Some("山本陽平".to_string()),
+                year: Some(2010),
+                kind: "book".to_string(),
+                url: None,
+                input: "978-4-7741-4204-3".to_string(),
+                provenance: r#"{"title":"NDL","author":"NDL","year":"NDL","slug":"rule"}"#.to_string(),
+                accessed: None,
+            },
+            changed,
+        }
+    }
+
+    #[test]
+    fn adopt_without_slug_shows_message() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = FakeStore::default();
+        raw.proposals = vec![source_proposal("isbn:9784774142043", "", true)];
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        app.on_key(key('r'));
+        app.on_key(key('a'));
+
+        assert!(!store.borrow().calls.iter().any(|c| c == "decide"));
+        assert_eq!(app.message(), Some("Set a slug before adopting (c)"));
+        assert_eq!(app.message_kind(), Some(MessageKind::Error));
+    }
+
+    #[test]
+    fn reject_and_reason_do_nothing_on_source() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = FakeStore::default();
+        raw.proposals = vec![source_proposal("isbn:9784774142043", "yamamoto2010", true)];
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        app.on_key(key('r'));
+
+        app.on_key(key('d'));
+        assert!(!store.borrow().calls.iter().any(|c| c == "decide"));
+        assert!(app.message().is_none());
+
+        app.on_key(key('A'));
+        assert!(app.review_reason().is_none());
+        assert!(!store.borrow().calls.iter().any(|c| c == "decide"));
+        assert!(app.message().is_none());
+    }
+
+    #[test]
+    fn change_on_source_picks_field_then_edits() {
+        use crate::sources::Field;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = FakeStore::default();
+        raw.proposals = vec![source_proposal("isbn:9784774142043", "yamamoto2010", true)];
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        app.on_key(key('r'));
+        store.borrow_mut().calls.clear();
+
+        // c → 項目の一覧 (title, author, year, slug)
+        app.on_key(key('c'));
+        let picker = app.source_field_picker().expect("field picker should open");
+        assert_eq!(picker.fields, [Field::Title, Field::Author, Field::Year, Field::Slug]);
+        assert_eq!(picker.cursor, 0);
+
+        // slug を選んで Enter → 入力欄 (今の値が入っている)
+        app.on_key(key('j'));
+        app.on_key(key('j'));
+        app.on_key(key('j'));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.source_field_picker().is_none());
+        let edit = app.source_edit().expect("edit input should open");
+        assert_eq!(edit.field, Field::Slug);
+        assert_eq!(edit.input.text(), "yamamoto2010");
+
+        // edit_source が Invalid → 入力欄を閉じずに理由を画面の下に出す
+        store.borrow_mut().edit_source_result =
+            Some(Err(Error::Invalid("slug 'dup' is already used".into())));
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "dup");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.source_edit().is_some());
+        assert_eq!(app.message(), Some("slug 'dup' is already used"));
+        assert_eq!(app.message_kind(), Some(MessageKind::Error));
+
+        // 正常に書き換えて Enter → edit_source が呼ばれ、提案を読み直し、入力欄を閉じる
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "yamamoto2010b");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.source_edit().is_none());
+        let st = store.borrow();
+        assert_eq!(
+            st.source_edits.last(),
+            Some(&(
+                "isbn:9784774142043".to_string(),
+                Field::Slug,
+                "yamamoto2010b".to_string()
+            ))
+        );
+        assert!(st.calls.iter().any(|c| c == "proposals"));
+    }
+
+    #[test]
+    fn open_source_on_review_opens_source_url() {
+        let mut store = FakeStore::default();
+        store.proposals = vec![source_proposal("isbn:9784774142043", "yamamoto2010", true)];
+        let mut app = App::new(Box::new(store), settings());
+        app.on_key(key('r'));
+
+        assert_eq!(
+            app.on_key(key('o')),
+            Some(Effect::Open(
+                "https://books.google.com/books?vid=ISBN9784774142043".to_string()
+            ))
+        );
     }
 }

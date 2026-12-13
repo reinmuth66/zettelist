@@ -1,6 +1,7 @@
 use crate::notes::NoteKind;
 use crate::queue::Job;
 use crate::review::{Decision, Proposal};
+use crate::sources::{FetchState, Field, SourceRow};
 use crate::tui::app::{App, MessageKind, WriteField, WriteForm};
 use crate::tui::keys::Screen;
 use crate::tui::text::{slash_date, truncate};
@@ -22,6 +23,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let has_promote = app.promote_title().is_some();
     let has_confirm = app.confirm_delete_count().is_some();
     let has_reason = app.review_reason().is_some();
+    let has_source_edit = app.source_edit().is_some();
     let has_confirm_merge = app.confirm_merge_counts().is_some();
     let has_confirm_discard = app.confirm_discard();
     let has_msg = app.message().is_some() || app.is_saving();
@@ -40,6 +42,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
         constraints.push(Constraint::Length(1));
     }
     if has_reason {
+        constraints.push(Constraint::Length(1));
+    }
+    if has_source_edit {
         constraints.push(Constraint::Length(1));
     }
     if has_confirm_merge {
@@ -86,6 +91,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_review_reason(frame, app, chunks[idx]);
         idx += 1;
     }
+    if has_source_edit {
+        draw_source_edit(frame, app, chunks[idx]);
+        idx += 1;
+    }
     if let Some((adopted, rejected)) = app.confirm_merge_counts() {
         let p = Paragraph::new(format!(
             "Merge {adopted} adopted, drop {rejected} rejected into main? [y/N]"
@@ -129,6 +138,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.hub_picker().is_some() {
         draw_hub_picker(frame, app, area);
     }
+    if app.source_field_picker().is_some() {
+        draw_source_field_picker(frame, app, area);
+    }
     if app.show_help() {
         draw_help(frame, app, area);
     }
@@ -137,12 +149,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let style = Style::default().fg(app.settings().theme.header);
     if app.screen() == Screen::Review {
-        let (links, hubs) = app.review_counts();
+        let (links, hubs, sources) = app.review_counts();
         let left = format!(
-            "review {}  (links {} / hubs {})",
+            "review {}  (links {} / hub {} / source {})",
             app.proposals().len(),
             links,
-            hubs
+            hubs,
+            sources
         );
         let text = if let Some(Proposal::Link { similarity, .. }) = app.current_proposal() {
             let right = format!("(similarity {:.2})", similarity);
@@ -184,7 +197,10 @@ fn has_two_columns(app: &App, area: Rect) -> bool {
     }
     match app.screen() {
         Screen::Inbox | Screen::Failed => true,
-        Screen::Review => app.current_proposal().is_some(),
+        Screen::Review => matches!(
+            app.current_proposal(),
+            Some(Proposal::Link { .. } | Proposal::Hub { .. })
+        ),
     }
 }
 
@@ -380,7 +396,9 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     match prop {
-        Proposal::Source { .. } => {}
+        Proposal::Source { row, changed } => {
+            render_review_source(frame, app, row, *changed, body_area);
+        }
         Proposal::Link { from, to, .. } => {
             if body_area.width < 80 {
                 render_review_note(frame, app, from, "New note", body_area);
@@ -402,6 +420,133 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
+}
+
+fn render_review_source(frame: &mut Frame, app: &App, row: &SourceRow, changed: bool, area: Rect) {
+    let theme = &app.settings().theme;
+    let dim = Style::default().fg(theme.dim);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Source  ", dim),
+            Span::styled(
+                row.id.clone(),
+                Style::default().fg(theme.header).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  input   ", dim),
+            Span::raw(row.input.clone()),
+        ]),
+    ];
+
+    if !changed {
+        let (label, style) = match app.source_fetch_state(&row.id) {
+            FetchState::Fetching => ("fetching", dim),
+            FetchState::Failed => ("fetch failed", Style::default().fg(theme.error)),
+            FetchState::NotFetched => ("not fetched", dim),
+        };
+        lines.push(Line::from(Span::styled(format!("  {label}"), style)));
+    } else {
+        let prov = row.provenance();
+        let format_origin = |key: &str| -> Option<String> {
+            let raw = prov.get(key)?;
+            Some(match raw.strip_suffix('*') {
+                Some(base) => format!("({base} *)"),
+                None => format!("({raw})"),
+            })
+        };
+        let year_str = row.year.map(|y| y.to_string()).unwrap_or_default();
+        let fields = [
+            ("title", row.title.as_str()),
+            ("author", row.author.as_deref().unwrap_or("")),
+            ("year", year_str.as_str()),
+            ("slug", row.slug.as_str()),
+        ];
+        for (name, val) in fields {
+            let mut spans = vec![
+                Span::styled(format!("  {name:<6}  "), dim),
+                Span::raw(val.to_string()),
+            ];
+            if let Some(origin) = format_origin(name) {
+                spans.push(Span::styled(format!("  {origin}"), dim));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((app.detail_scroll(), 0));
+    frame.render_widget(p, area);
+}
+
+fn source_field_name(field: Field) -> &'static str {
+    match field {
+        Field::Title => "title",
+        Field::Author => "author",
+        Field::Year => "year",
+        Field::Slug => "slug",
+    }
+}
+
+fn draw_source_edit(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(edit) = app.source_edit() else {
+        return;
+    };
+    let theme = &app.settings().theme;
+    let label = format!("{}: ", source_field_name(edit.field));
+    let label_w = label.width() as u16;
+    let field_w = area.width.saturating_sub(label_w);
+    let (text, col) = edit.input.view(field_w);
+    let line = Line::from(vec![
+        Span::styled(
+            label,
+            Style::default().fg(theme.cursor).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(text),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+    if area.width > 0 {
+        let cx = (area.x + label_w + col).min(area.x + area.width.saturating_sub(1));
+        frame.set_cursor_position((cx, area.y));
+    }
+}
+
+fn draw_source_field_picker(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(picker) = app.source_field_picker() else {
+        return;
+    };
+    let theme = &app.settings().theme;
+    let w = area.width.min(30);
+    let h = area.height.min((picker.fields.len() as u16 + 2).clamp(4, 14));
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let popup = Rect::new(x, y, w, h);
+
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered().title(" Edit a field ");
+    let items: Vec<ListItem> = picker
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let is_cur = i == picker.cursor;
+            let prefix = if is_cur { "> " } else { "  " };
+            let style = if is_cur {
+                Style::default().fg(theme.cursor).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            ListItem::new(Line::from(Span::styled(
+                format!("{prefix}{}", source_field_name(*field)),
+                style,
+            )))
+        })
+        .collect();
+    let list = List::new(items).block(block);
+    let mut state = ListState::default();
+    state.select(Some(picker.cursor));
+    frame.render_stateful_widget(list, popup, &mut state);
 }
 
 fn render_review_note(frame: &mut Frame, app: &App, slug: &str, heading: &str, area: Rect) {
@@ -1600,5 +1745,120 @@ mod tests {
         // カーソルは title 行の入力先頭 (x = "title │ ".width() = 8, y = 10)
         let pos = terminal.get_cursor_position().unwrap();
         assert_eq!((pos.x, pos.y), (8, 10));
+    }
+
+    fn sample_source_row(id: &str, slug: &str, provenance: &str) -> crate::sources::SourceRow {
+        crate::sources::SourceRow {
+            id: id.to_string(),
+            slug: slug.to_string(),
+            title: "Webを支える技術".to_string(),
+            author: Some("山本陽平".to_string()),
+            year: Some(2010),
+            kind: "book".to_string(),
+            url: None,
+            input: "978-4-7741-4204-3".to_string(),
+            provenance: provenance.to_string(),
+            accessed: None,
+        }
+    }
+
+    #[test]
+    fn source_proposal_shows_fields_with_their_origin() {
+        let mut store = FakeStore::default();
+        store.proposals = vec![Proposal::Source {
+            row: sample_source_row(
+                "isbn:9784774142043",
+                "yamamoto2010",
+                r#"{"title":"NDL","author":"NDL","year":"NDL","slug":"rule*"}"#,
+            ),
+            changed: true,
+        }];
+        let mut app = App::new(Box::new(store), settings());
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+
+        let screen = render(&app, 100, 20);
+        let first_line = screen.lines().next().unwrap_or_default();
+        assert_eq!(first_line.trim_end(), "review 1  (links 0 / hub 0 / source 1)");
+        assert!(screen.contains("isbn:9784774142043"), "{screen}");
+        assert!(screen.contains("title"), "{screen}");
+        assert!(screen.contains("Webを支える技術"), "{screen}");
+        assert!(screen.contains("(NDL)"), "{screen}");
+        assert!(screen.contains("slug"), "{screen}");
+        assert!(screen.contains("(rule *)"), "{screen}");
+        assert!(!screen.contains("[a]") && !screen.contains("[o]"), "{screen}");
+        let divider = screen.lines().nth(1).unwrap_or_default();
+        assert!(!divider.contains('┬'), "{screen}");
+    }
+
+    #[test]
+    fn unchanged_source_shows_fetch_state() {
+        use crate::sources::FetchState;
+
+        let mut store = FakeStore::default();
+        store.proposals = vec![
+            Proposal::Source {
+                row: sample_source_row("isbn:9784774142043", "", "{}"),
+                changed: false,
+            },
+            Proposal::Source {
+                row: sample_source_row("doi:10.1234/fetching", "", "{}"),
+                changed: false,
+            },
+            Proposal::Source {
+                row: sample_source_row("url:https://example.com", "", "{}"),
+                changed: false,
+            },
+        ];
+        store
+            .fetch_states
+            .insert("isbn:9784774142043".to_string(), FetchState::Failed);
+        store
+            .fetch_states
+            .insert("doi:10.1234/fetching".to_string(), FetchState::Fetching);
+
+        let mut app = App::new(Box::new(store), settings());
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+
+        let screen1 = render(&app, 100, 20);
+        assert!(screen1.contains("fetch failed"), "{screen1}");
+
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        let screen2 = render(&app, 100, 20);
+        assert!(screen2.contains("fetching"), "{screen2}");
+
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        let screen3 = render(&app, 100, 20);
+        assert!(screen3.contains("not fetched"), "{screen3}");
+    }
+
+    #[test]
+    fn help_on_source_proposal_lists_source_keys() {
+        let mut store = FakeStore::default();
+        store.proposals = vec![Proposal::Source {
+            row: sample_source_row(
+                "isbn:9784774142043",
+                "yamamoto2010",
+                r#"{"title":"NDL","slug":"rule"}"#,
+            ),
+            changed: true,
+        }];
+        let mut app = App::new(Box::new(store), settings());
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+
+        let keys: Vec<String> = app.help_keys().into_iter().map(|(k, _)| k).collect();
+        for expected in ["a", "c", "o", "n / N", "u / Ctrl-r", "m", "Esc"] {
+            assert!(
+                keys.iter().any(|k| k == expected),
+                "missing {expected} in {keys:?}"
+            );
+        }
+        assert!(!keys.iter().any(|k| k == "A"), "unexpected A in {keys:?}");
+        assert!(!keys.iter().any(|k| k == "d"), "unexpected d in {keys:?}");
+
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("Open the source page"), "{screen}");
+        assert!(!screen.contains("Adopt with a reason"), "{screen}");
+        assert!(!screen.contains("Reject and go to the next"), "{screen}");
     }
 }
