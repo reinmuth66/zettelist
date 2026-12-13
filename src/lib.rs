@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod embed;
 pub mod error;
+pub mod http;
 pub mod notes;
 pub mod omnigraph;
 pub mod ops;
