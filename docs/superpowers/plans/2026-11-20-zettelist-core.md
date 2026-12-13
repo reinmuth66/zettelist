@@ -124,7 +124,7 @@ git commit -m "docs: Record plan 2 omnigraph checks"
 
 - [ ] **Step 2: 失敗するテストを書く**
 
-`tests/common/mod.rs` の `TestServer::start` は、一時ディレクトリに `schema/` を写し、確認の記録の手順 1 から 4 (`OMNIGRAPH_HOME` と `OLLAMA_API_KEY=ollama` を一時的な値にする) を行い、空いているポート (`127.0.0.1:0` で bind して得る) で `omnigraph-server` を起動し、`/healthz` が 200 を返すまで最大 30 秒待つ。
+`tests/common/mod.rs` の `TestServer::start` は、一時ディレクトリに `schema/` を写し、確認の記録の手順 1 から 4 (`OMNIGRAPH_HOME` と `OLLAMA_API_KEY=ollama` を一時的な値にする) を行い、空いているポート (`127.0.0.1:0` で bind して得る) で `omnigraph-server` を起動し、`/readyz` が 200 を返すまで最大 30 秒待つ。
 
 `tests/omnigraph.rs`:
 
