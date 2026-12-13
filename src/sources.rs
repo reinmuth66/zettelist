@@ -11,6 +11,7 @@ use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 const SOURCE_RETURN: &str = "$s.id as id, $s.slug as slug, $s.title as title, $s.author as author, \
     $s.year as year, $s.kind as kind, $s.url as url, $s.input as input, \
@@ -122,13 +123,14 @@ fn is_user(p: &Provenance, field: &str) -> bool {
     p.get(field).map(String::as_str) == Some("user")
 }
 
-/// main の Source を取得した書誌で埋め、review に書く。呼ぶ側が review.lock を持つ。
+/// main の Source を取得した書誌で埋め、review に書く。review に触る直前に review.lock を取る。
 pub fn register(
     og: &Omnigraph,
     fetch: &dyn Fetch,
     google_key: Option<&str>,
     id: &str,
     today: NaiveDate,
+    review_lock: &Path,
 ) -> Result<(), Error> {
     // 1. main の Source を読む。なければ終了。slug が空でなければすでに登録済み。
     let Some(main_row) = read(og, MAIN, id)? else {
@@ -180,8 +182,9 @@ pub fn register(
         None
     };
 
-    // 4 & 5. ensure_review のあと、main と review の既存 slug を避けて slug を決め、
+    // 4 & 5. review.lock を取ってから ensure_review し、main と review の既存 slug を避けて slug を決め、
     // review 側で利用者が手直しした項目 (`user`) を残して書く。
+    let _lock = crate::review::lock_review(review_lock)?;
     ensure_review(og)?;
     let taken = used_slugs(og, id)?;
 

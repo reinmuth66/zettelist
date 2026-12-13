@@ -124,7 +124,7 @@ fn register_writes_fetched_record_to_review_only() {
         include_str!("fixtures/biblio/ndl_9784774142043.xml"),
     );
     let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-    sources::register(&og, &fetch, None, "isbn:9784774142043", today).unwrap();
+    sources::register(&og, &fetch, None, "isbn:9784774142043", today, &s.state_dir().join("review.lock")).unwrap();
 
     let rev = sources::read(&og, "review", "isbn:9784774142043").unwrap().unwrap();
     assert_eq!(rev.title, "Webを支える技術 : HTTP、URI、HTML、そしてREST");
@@ -176,7 +176,7 @@ fn register_skips_already_registered() {
         include_str!("fixtures/biblio/ndl_9784774142043.xml"),
     );
     let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-    sources::register(&og, &fetch, None, "isbn:9784774142043", today).unwrap();
+    sources::register(&og, &fetch, None, "isbn:9784774142043", today, &s.state_dir().join("review.lock")).unwrap();
     assert_eq!(fetch.call_count(), 0);
 }
 
@@ -197,7 +197,7 @@ fn register_keeps_user_fields() {
         include_str!("fixtures/biblio/ndl_9784774142043.xml"),
     );
     let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-    sources::register(&og, &fetch, None, "isbn:9784774142043", today).unwrap();
+    sources::register(&og, &fetch, None, "isbn:9784774142043", today, &s.state_dir().join("review.lock")).unwrap();
 
     let after = sources::read(&og, "review", "isbn:9784774142043").unwrap().unwrap();
     assert_eq!(after.slug, "mine2010");
@@ -259,7 +259,7 @@ fn register_avoids_slugs_used_on_main_and_review() {
         include_str!("fixtures/biblio/ndl_9784774142043.xml"),
     );
     let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-    sources::register(&og, &fetch, None, "isbn:9784774142043", today).unwrap();
+    sources::register(&og, &fetch, None, "isbn:9784774142043", today, &s.state_dir().join("review.lock")).unwrap();
 
     let rev = sources::read(&og, "review", "isbn:9784774142043").unwrap().unwrap();
     assert_eq!(rev.slug, "yamamoto2010c");
@@ -278,7 +278,7 @@ fn article_without_author_uses_site_and_accessed_year() {
         include_str!("fixtures/biblio/page_og_only.html"),
     );
     let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-    sources::register(&og, &fetch, None, &id, today).unwrap();
+    sources::register(&og, &fetch, None, &id, today, &s.state_dir().join("review.lock")).unwrap();
 
     let rev = sources::read(&og, "review", &id).unwrap().unwrap();
     assert_eq!(rev.slug, "blogrustlangorg2026");
@@ -312,7 +312,7 @@ fn kanji_author_leaves_slug_empty_with_mark() {
         include_str!("fixtures/biblio/page_japanese_author.html"),
     );
     let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-    sources::register(&og, &fetch, None, &id, today).unwrap();
+    sources::register(&og, &fetch, None, &id, today, &s.state_dir().join("review.lock")).unwrap();
 
     let rev = sources::read(&og, "review", &id).unwrap().unwrap();
     assert_eq!(rev.slug, "");
@@ -331,7 +331,7 @@ fn not_found_is_permanent() {
 
     let fetch = FakeFetch::new();
     let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-    let err = sources::register(&og, &fetch, None, "isbn:9784774142043", today).unwrap_err();
+    let err = sources::register(&og, &fetch, None, "isbn:9784774142043", today, &s.state_dir().join("review.lock")).unwrap_err();
     assert!(matches!(err, Error::Permanent(_)), "{err:?}");
 
     let after = sources::read(&og, "review", "isbn:9784774142043").unwrap();
@@ -367,7 +367,7 @@ fn doi_sets_url_and_provisional_ids_lists_empty_slugs() {
         include_str!("fixtures/biblio/crossref_work.json"),
     );
     let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-    sources::register(&og, &fetch, None, "doi:10.1145/3290605.3300233", today).unwrap();
+    sources::register(&og, &fetch, None, "doi:10.1145/3290605.3300233", today, &s.state_dir().join("review.lock")).unwrap();
 
     let rev = sources::read(&og, "review", "doi:10.1145/3290605.3300233").unwrap().unwrap();
     assert_eq!(rev.slug, "amershi2019");
@@ -420,4 +420,62 @@ fn worker_executes_write_note_and_register_source() {
     assert_eq!(rev.kind, "paper");
     assert_eq!(rev.url.as_deref(), Some("https://arxiv.org/abs/1706.03762"));
     assert_eq!(rev.provenance().get("url").map(String::as_str), Some("rule"));
+}
+
+#[test]
+fn register_does_not_hold_review_lock_during_fetch() {
+    struct LockCheckingFetch {
+        lock_path: std::path::PathBuf,
+        body: String,
+        checked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Fetch for LockCheckingFetch {
+        fn get(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<Option<String>, Error> {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&self.lock_path)
+                .unwrap();
+            assert!(
+                file.try_lock().is_ok(),
+                "review.lock must not be held during biblio::lookup HTTP fetch"
+            );
+            drop(file);
+            self.checked.store(true, Ordering::SeqCst);
+            Ok(Some(self.body.clone()))
+        }
+    }
+
+    let s = TestServer::start();
+    let og = s.og();
+    provisional_source(&og, "isbn:9784774142043", "978-4-7741-4204-3");
+
+    let paths = Paths { config: s.state_dir().join("config.toml"), state: s.state_dir().to_path_buf() };
+    let lock_path = paths.review_lock();
+    let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fetch = LockCheckingFetch {
+        lock_path: lock_path.clone(),
+        body: include_str!("fixtures/biblio/ndl_9784774142043.xml").to_string(),
+        checked: checked.clone(),
+    };
+    let ctx = zettelist::Ctx {
+        config: s.config(),
+        paths,
+        og: s.og(),
+        embedder: Box::new(common::FixedEmbedder(std::collections::HashMap::new())),
+        queue: Queue::open(s.state_dir()).unwrap(),
+        fetch: Box::new(fetch),
+    };
+
+    zettelist::worker::execute(&ctx, &Job::RegisterSource { id: "isbn:9784774142043".to_string() }).unwrap();
+
+    assert!(checked.load(Ordering::SeqCst), "fetch should have been called");
+    let rev = sources::read(&ctx.og, "review", "isbn:9784774142043").unwrap().unwrap();
+    assert_eq!(rev.slug, "yamamoto2010");
+
+    // 完了後は review.lock が解放されていること
+    let file = std::fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+    assert!(file.try_lock().is_ok(), "review.lock should be released after register");
 }

@@ -48,16 +48,14 @@ pub fn execute(ctx: &Ctx, job: &Job) -> Result<(), Error> {
         }
         // backup.repo が未設定の人には何も起きない
         Job::Backup { message } => backup::run(ctx, message).map(|_| ()),
-        Job::RegisterSource { id } => {
-            let _lock = lock_review(&ctx.paths.review_lock())?;
-            sources::register(
-                &ctx.og,
-                ctx.fetch.as_ref(),
-                biblio::google_books_key().as_deref(),
-                id,
-                Local::now().date_naive(),
-            )
-        }
+        Job::RegisterSource { id } => sources::register(
+            &ctx.og,
+            ctx.fetch.as_ref(),
+            biblio::google_books_key().as_deref(),
+            id,
+            Local::now().date_naive(),
+            &ctx.paths.review_lock(),
+        ),
     }
 }
 
