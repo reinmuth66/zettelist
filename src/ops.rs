@@ -53,10 +53,16 @@ pub fn write_with(og: &Omnigraph, queue: &Queue, paths: &Paths, note: NewNote) -
     match write_note(og, &note) {
         Ok(written) => {
             // 保存は済んでいるので、後処理の失敗では失敗にしない
-            let queue_warning = queue
-                .push(Job::Embed { kind: written.kind, slug: written.slug.clone() })
-                .err()
-                .map(|e| format!("failed to queue the embedding: {e}"));
+            let mut warnings = Vec::new();
+            if let Err(e) = queue.push(Job::Embed { kind: written.kind, slug: written.slug.clone() }) {
+                warnings.push(format!("failed to queue the embedding: {e}"));
+            }
+            if let Some(id) = written.new_source {
+                if let Err(e) = queue.push(Job::RegisterSource { id }) {
+                    warnings.push(format!("failed to queue source registration: {e}"));
+                }
+            }
+            let queue_warning = if warnings.is_empty() { None } else { Some(warnings.join("; ")) };
             let worker_warning = start_worker_at(paths);
             Ok(Done { value: WriteOutcome::Saved(written.slug), queue_warning, worker_warning })
         }

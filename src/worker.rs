@@ -1,13 +1,16 @@
 //! 待ち行列を処理する worker。
 
 use crate::backup;
+use crate::biblio;
 use crate::error::Error;
 use crate::notes::{note_text, set_embedding, write_note, NoteKind};
 use crate::paths::Paths;
 use crate::propose::propose_for;
 use crate::queue::{Job, Queue};
 use crate::review::lock_review;
+use crate::sources;
 use crate::Ctx;
+use chrono::Local;
 use serde_json::json;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::process::CommandExt;
@@ -25,8 +28,13 @@ pub fn execute(ctx: &Ctx, job: &Job) -> Result<(), Error> {
             let written = write_note(&ctx.og, note)?;
             ctx.queue
                 .push(Job::Embed { kind: written.kind, slug: written.slug })
-                .map(|_| ())
-                .map_err(|e| Error::Transient(format!("failed to queue the embedding: {e}")))
+                .map_err(|e| Error::Transient(format!("failed to queue the embedding: {e}")))?;
+            if let Some(id) = written.new_source {
+                ctx.queue
+                    .push(Job::RegisterSource { id })
+                    .map_err(|e| Error::Transient(format!("failed to queue source registration: {e}")))?;
+            }
+            Ok(())
         }
         Job::Embed { kind, slug } => embed_note(ctx, *kind, slug).map(|_| ()),
         Job::Promote { slug } => {
@@ -40,6 +48,16 @@ pub fn execute(ctx: &Ctx, job: &Job) -> Result<(), Error> {
         }
         // backup.repo が未設定の人には何も起きない
         Job::Backup { message } => backup::run(ctx, message).map(|_| ()),
+        Job::RegisterSource { id } => {
+            let _lock = lock_review(&ctx.paths.review_lock())?;
+            sources::register(
+                &ctx.og,
+                ctx.fetch.as_ref(),
+                biblio::google_books_key().as_deref(),
+                id,
+                Local::now().date_naive(),
+            )
+        }
     }
 }
 

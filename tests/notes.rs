@@ -179,7 +179,10 @@ fn replaying_a_literature_note_does_not_duplicate() {
     let n = note("引用", Some("978-4-480-06899-8"), Some("p.1"), at_ten());
     let a = write_note(&og, &n).unwrap();
     let b = write_note(&og, &n).unwrap();
-    assert_eq!(a, b);
+    assert_eq!(a.slug, b.slug);
+    assert_eq!(a.kind, b.kind);
+    assert_eq!(a.new_source.as_deref(), Some("isbn:9784480068998"));
+    assert_eq!(b.new_source, None);
     assert_eq!(a.kind, NoteKind::Literature);
     assert_eq!(count(&og, "Literature"), 1);
     assert_eq!(sources(&og).len(), 1);

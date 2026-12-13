@@ -70,19 +70,9 @@ fn resolve_source_conflicts(og: &Omnigraph, conflicts: &[MergeConflict]) -> Resu
 
 /// main 側の Source の全項目を review に書き戻す。
 fn sync_source_from_main(og: &Omnigraph, id: &str) -> Result<(), Error> {
-    let rows = og.query(
-        MAIN,
-        "query q($id: String) { match { $s: Source { id: $id } } \
-         return { $s.id as id, $s.slug as slug, $s.title as title, $s.author as author, \
-                  $s.year as year, $s.kind as kind, $s.url as url, $s.input as input, \
-                  $s.provenance as provenance, $s.accessed as accessed } }",
-        json!({ "id": id }),
-    )?;
-    let row = rows
-        .into_iter()
-        .next()
+    let row = crate::sources::read(og, MAIN, id)?
         .ok_or_else(|| Error::Permanent(format!("Source '{id}' is missing on {MAIN}")))?;
-    og.load(REVIEW, &[json!({"type": "Source", "data": row})])
+    og.load(REVIEW, &[row.line()])
 }
 
 /// review から、指定の Source を指す Literature とその Source を消す。

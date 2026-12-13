@@ -761,6 +761,7 @@ fn job_summary(job: &Job) -> String {
         }
         Job::Promote { slug } => slug.clone(),
         Job::Backup { message } => message.clone(),
+        Job::RegisterSource { id } => id.clone(),
     }
 }
 
