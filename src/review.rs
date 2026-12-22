@@ -147,44 +147,74 @@ fn includes_on(og: &Omnigraph, branch: &str) -> Result<Vec<(String, String)>, Er
     Ok(rows.iter().map(|r| (text(r, "hub"), text(r, "perm"))).collect())
 }
 
+fn source_row_from_diff(side: Option<&Value>, id: &str) -> Result<SourceRow, Error> {
+    let mut map = side
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| Error::Permanent(format!("branch diff Source '{id}' has no properties")))?;
+    map.entry("id".to_string()).or_insert_with(|| Value::String(id.to_string()));
+    serde_json::from_value(Value::Object(map))
+        .map_err(|e| Error::Permanent(format!("cannot read Source row from branch diff '{id}': {e}")))
+}
+
 /// review にあって main と違う Source と main で slug が空の Source、および review にあって main にない Links と Includes。
 /// 出典、リンク (近い順)、Hub の順。review ブランチがまだなくても仮の Source は返す (ブランチは作らない)。
 pub fn list_proposals(og: &Omnigraph) -> Result<Vec<Proposal>, Error> {
-    let has_review = og.branches()?.iter().any(|b| b == REVIEW);
-    let main_sources: HashMap<String, SourceRow> =
-        sources::read_all(og, MAIN)?.into_iter().map(|r| (r.id.clone(), r)).collect();
-    let review_sources: HashMap<String, SourceRow> = if has_review {
-        sources::read_all(og, REVIEW)?.into_iter().map(|r| (r.id.clone(), r)).collect()
-    } else {
-        HashMap::new()
-    };
+    let changes = og.branch_diff(REVIEW, MAIN)?.unwrap_or_default();
+    let provisional = sources::read_provisional(og)?;
 
-    let mut proposals: Vec<Proposal> = Vec::new();
     let mut source_proposals: Vec<(bool, SourceRow)> = Vec::new();
-    for (id, main_row) in &main_sources {
-        if let Some(rev_row) = review_sources.get(id) {
-            if rev_row != main_row {
-                source_proposals.push((true, rev_row.clone()));
-                continue;
+    let mut changed_source_ids: HashSet<String> = HashSet::new();
+    let mut links: Vec<Proposal> = Vec::new();
+    let mut hubs: Vec<(String, String)> = Vec::new();
+
+    for c in &changes {
+        let kind = c.get("kind").and_then(Value::as_str);
+        let type_name = c.pointer("/type/name").and_then(Value::as_str);
+        let op = c.get("op").and_then(Value::as_str);
+        match (kind, type_name, op) {
+            (Some("node"), Some("Source"), Some("update")) => {
+                let id = c.get("id").and_then(Value::as_str).unwrap_or_default();
+                let before = source_row_from_diff(c.get("before"), id)?;
+                let after = source_row_from_diff(c.get("after"), id)?;
+                if before != after {
+                    changed_source_ids.insert(after.id.clone());
+                    source_proposals.push((true, after));
+                }
             }
-        }
-        if main_row.slug.is_empty() {
-            source_proposals.push((false, main_row.clone()));
+            (Some("edge"), Some("Links"), Some("insert" | "update")) => {
+                let from = c.pointer("/after/endpoints/from").and_then(Value::as_str).unwrap_or_default();
+                let to = c.pointer("/after/endpoints/to").and_then(Value::as_str).unwrap_or_default();
+                let similarity = c
+                    .pointer("/after/properties/similarity")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32;
+                links.push(Proposal::Link {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                    similarity,
+                });
+            }
+            (Some("edge"), Some("Includes"), Some("insert" | "update")) => {
+                let hub = c.pointer("/after/endpoints/from").and_then(Value::as_str).unwrap_or_default();
+                let note = c.pointer("/after/endpoints/to").and_then(Value::as_str).unwrap_or_default();
+                hubs.push((hub.to_string(), note.to_string()));
+            }
+            _ => {}
         }
     }
+
+    for row in provisional {
+        if !changed_source_ids.contains(&row.id) {
+            source_proposals.push((false, row));
+        }
+    }
+
+    let mut proposals: Vec<Proposal> = Vec::new();
     source_proposals.sort_by(|(cx, rx), (cy, ry)| (!*cx).cmp(&!*cy).then_with(|| rx.id.cmp(&ry.id)));
     proposals.extend(source_proposals.into_iter().map(|(changed, row)| Proposal::Source { row, changed }));
 
-    if !has_review {
-        return Ok(proposals);
-    }
-
-    let in_main: HashSet<(String, String)> = links_on(og, MAIN)?.into_iter().map(|(a, b, _)| (a, b)).collect();
-    let mut links: Vec<Proposal> = links_on(og, REVIEW)?
-        .into_iter()
-        .filter(|(a, b, _)| !in_main.contains(&(a.clone(), b.clone())))
-        .map(|(from, to, similarity)| Proposal::Link { from, to, similarity })
-        .collect();
     let sim = |p: &Proposal| match p {
         Proposal::Link { similarity, .. } => *similarity,
         Proposal::Source { .. } | Proposal::Hub { .. } => 0.0,
@@ -193,9 +223,6 @@ pub fn list_proposals(og: &Omnigraph) -> Result<Vec<Proposal>, Error> {
     links.sort_by(|x, y| sim(y).total_cmp(&sim(x)).then_with(|| x.key().cmp(&y.key())));
     proposals.extend(links);
 
-    let hubs_in_main: HashSet<(String, String)> = includes_on(og, MAIN)?.into_iter().collect();
-    let mut hubs: Vec<(String, String)> =
-        includes_on(og, REVIEW)?.into_iter().filter(|p| !hubs_in_main.contains(p)).collect();
     hubs.sort();
     proposals.extend(hubs.into_iter().map(|(hub, note)| Proposal::Hub { hub, note }));
     Ok(proposals)
