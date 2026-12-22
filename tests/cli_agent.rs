@@ -714,7 +714,7 @@ fn adopt_with_reason_then_merge() {
     );
     assert_eq!(ok, json!({"ok": true}));
     let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--merge", "--yes", "--json"]).output().unwrap());
-    assert_eq!(out, json!({"links": 1, "hubs": 0}));
+    assert_eq!(out, json!({"sources": 0, "links": 1, "hubs": 0}));
     assert_eq!(main_links(&og), vec![(a.clone(), b.clone(), Some("同じ話".to_string()))]);
     let jobs = pending(dir.path());
     assert_eq!(jobs.len(), 1, "{jobs:?}");
@@ -736,7 +736,7 @@ fn reject_then_merge_drops() {
     let ok = json_out(&zl_on(&server, dir.path(), 0.0).args(["--reject", &key_ab, "--json"]).output().unwrap());
     assert_eq!(ok, json!({"ok": true}));
     let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--merge", "--yes", "--json"]).output().unwrap());
-    assert_eq!(out, json!({"links": 0, "hubs": 0}));
+    assert_eq!(out, json!({"sources": 0, "links": 0, "hubs": 0}));
     assert!(main_links(&og).is_empty());
     let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--review", "--json"]).output().unwrap());
     let keys: Vec<_> = out.as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap().to_string()).collect();
@@ -795,6 +795,60 @@ fn merge_requires_yes() {
     assert!(pending(dir.path()).is_empty());
     let state = std::fs::read_to_string(review_json_path(dir.path())).unwrap();
     assert!(state.contains(&key_ab), "判断が残っているはず: {state}");
+}
+
+#[test]
+fn review_lists_source_proposals() {
+    let server = TestServer::start();
+    let og = server.og();
+    let dir = tempfile::tempdir().unwrap();
+    let now = Local::now();
+    // 取得済みの Source と仮のままの Source を用意
+    write_note(&og, &new_note("メモ A", Some("978-4-7741-4204-3"), now)).unwrap();
+    write_note(&og, &new_note("メモ B", Some("978-4-0000-0000-1"), now + Duration::minutes(1))).unwrap();
+    ensure_review(&og).unwrap();
+    og.load(
+        "review",
+        &[json!({"type":"Source","data":{
+            "id":"isbn:9784774142043",
+            "slug":"yamamoto2010",
+            "title":"Webを支える技術",
+            "author":"山本陽平",
+            "year":2010,
+            "kind":"book",
+            "input":"978-4-7741-4204-3",
+            "provenance":"{\"title\":\"NDL\",\"slug\":\"rule\"}"
+        }})],
+    )
+    .unwrap();
+
+    let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--review", "--json"]).output().unwrap());
+    let items = out.as_array().unwrap();
+    assert_eq!(items.len(), 2, "{out}");
+    assert_eq!(items[0]["key"], "source:isbn:9784774142043");
+    assert_eq!(items[0]["type"], "source");
+    assert_eq!(items[0]["slug"], "yamamoto2010");
+    assert_eq!(items[0]["title"], "Webを支える技術");
+    assert_eq!(items[1]["key"], "source:isbn:9784000000001");
+    assert_eq!(items[1]["type"], "source");
+    assert_eq!(items[1]["slug"], "");
+    assert_eq!(items[1]["title"], "978-4-0000-0000-1");
+
+    let human = zl_on(&server, dir.path(), 0.0).arg("--review").output().unwrap();
+    assert!(human.status.success(), "{}", String::from_utf8_lossy(&human.stderr));
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[0], "source:isbn:9784774142043  yamamoto2010  Webを支える技術");
+    assert_eq!(lines[1], "source:isbn:9784000000001  (no slug)  978-4-0000-0000-1");
+
+    // CLI の --reject source:... は Invalid (exit code 2)
+    let rej = zl_on(&server, dir.path(), 0.0)
+        .args(["--reject", "source:isbn:9784774142043", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(rej.status.code(), Some(2), "{}", String::from_utf8_lossy(&rej.stderr));
+    let err: serde_json::Value = serde_json::from_slice(&rej.stderr).unwrap();
+    assert_eq!(err["kind"], "invalid");
 }
 
 #[test]
@@ -1091,4 +1145,65 @@ fn json_without_action_is_an_error_not_success() {
     assert_eq!(err["kind"], "invalid");
     assert!(err["error"].as_str().is_some_and(|m| m.contains("cannot start the TUI")), "{err}");
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn register_sources_queues_each_provisional_source_once() {
+    let server = TestServer::start();
+    let og = server.og();
+    let now = Local::now();
+    // write_note は待ち行列に積まないので、仮の Source (slug が空) だけが main にできる
+    write_note(&og, &new_note("本1", Some("9784480068998"), now)).unwrap();
+    write_note(&og, &new_note("論文1", Some("10.1145/3290605.3300233"), now + Duration::seconds(1))).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--register-sources", "--json"]).output().unwrap());
+    assert_eq!(out["queued"], 2);
+    let queued = pending(dir.path());
+    assert_eq!(queued.len(), 2);
+    assert!(queued.iter().all(|e| e["job"].get("RegisterSource").is_some()), "{queued:?}");
+
+    // すでに pending にあるので 2 回目は積まない
+    let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--register-sources", "--json"]).output().unwrap());
+    assert_eq!(out["queued"], 0);
+    assert_eq!(pending(dir.path()).len(), 2);
+
+    // 1 件を failed に移しても、まだ積まない
+    let q = Queue::open(&dir.path().join("state")).unwrap();
+    let entry = q.next_ready(std::time::SystemTime::now() + std::time::Duration::from_secs(1)).unwrap().unwrap();
+    q.fail(entry, "一時的な失敗").unwrap();
+    assert_eq!(pending(dir.path()).len(), 1);
+    assert_eq!(failed_ids(dir.path()).len(), 1);
+
+    let out = json_out(&zl_on(&server, dir.path(), 0.0).args(["--register-sources", "--json"]).output().unwrap());
+    assert_eq!(out["queued"], 0);
+    assert_eq!(pending(dir.path()).len(), 1);
+    assert_eq!(failed_ids(dir.path()).len(), 1);
+}
+
+#[test]
+fn register_sources_human_output_and_conflicts() {
+    let server = TestServer::start();
+    let og = server.og();
+    write_note(&og, &new_note("本1", Some("9784480068998"), Local::now())).unwrap();
+    write_note(&og, &new_note("論文1", Some("10.1145/3290605.3300233"), Local::now() + Duration::seconds(1)))
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = zl_on(&server, dir.path(), 0.0).arg("--register-sources").output().unwrap();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert_eq!(String::from_utf8(first.stdout).unwrap().trim(), "Queued 2 source registrations");
+
+    let second = zl_on(&server, dir.path(), 0.0).arg("--register-sources").output().unwrap();
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    assert_eq!(String::from_utf8(second.stdout).unwrap().trim(), "No sources to register");
+
+    for args in [
+        vec!["--register-sources", "--inbox"],
+        vec!["--register-sources", "--reason", "理由"],
+        vec!["--register-sources", "--force"],
+    ] {
+        let output = zl(dir.path()).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
 }

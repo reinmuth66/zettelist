@@ -88,13 +88,15 @@ zl --json --merge --yes
 `--review` の出力:
 
 ```
-[{"key":"link:a:b","type":"link","from":"a","to":"b","similarity":0.82,"decision":"adopt|reject|null","reason":str|null},
+[{"key":"source:<id>","type":"source","slug":str,"title":str,"decision":"adopt|reject|null","reason":str|null},
+ {"key":"link:a:b","type":"link","from":"a","to":"b","similarity":0.82,"decision":"adopt|reject|null","reason":str|null},
  {"key":"hub:h:n","type":"hub","hub":"h","note":"n","decision":"adopt|reject|null","reason":str|null}]
 ```
 
 - `key` を `--adopt` `--reject` `--undecide` に渡す。`decision` が `null` のものは未判断。`--reason` は `--adopt` にだけ付けられる。
+- 出典の提案 (`source:<id>`) は `--adopt` で採用できる。`slug` が空のままでは採用できない (`invalid`、終了コード 2)。また、出典の提案は却下できない (`--reject` は入力の誤りになり、終了コード 2)。
 - 提案は、昇格のあとに worker が裏で作る。昇格の直後は `--review` が空のことがあるので、少し待ってからもう一度見る。
-- `--merge --yes` は、採用したものを main に取り込み、却下したものを捨てる。未判断の提案は取り込まれない。成功すると `{"links": 3, "hubs": 1}`。
+- `--merge --yes` は、採用したものを main に取り込み、却下したものを捨てる。未判断の提案は取り込まれない。成功すると `{"sources": 1, "links": 3, "hubs": 1}`。
 - main から消えたノート (`--delete` や Studio で消したもの) を端に持つ提案は、次の `--merge` か提案の書き込みのときに、付けた判断ごと捨てられる。件数には数えない。それまでは `--review` に出ることがある。
 - 存在しない key は終了コード 2 で、何も書き換えない。
 
@@ -107,7 +109,7 @@ zl --json --retry-all
 zl --json --discard <id> --yes
 ```
 
-- `--failed` の出力は `[{"id","job":"write_note|embed|promote|backup","attempts":4,"last_error":str|null}]`。
+- `--failed` の出力は `[{"id","job":"write_note|embed|promote|register_source|backup","attempts":4,"last_error":str|null}]`。
 - `--retry` `--retry-all` `--discard` は成功すると `{"ok": true}`。`--discard` は `--yes` が要る。知らない id は終了コード 2。
 
 ## 典型の流れ
@@ -138,11 +140,13 @@ zl --json --discard <id> --yes
 
 ```
 zl --json --reembed
+zl --json --register-sources
 zl --json --backup
 zl --worker
 ```
 
 - `--reembed`: すべてのノートの埋め込みを作り直す待ち行列を積む。成功すると `{"count": n}`。`--similar` がいつまでも空のままのときに使う。
+- `--register-sources`: `slug` が空のままの仮の出典について、書誌を取得するジョブを待ち行列に積む (すでに待ち行列や失敗一覧にあるものは積まない)。成功すると `{"queued": n}`。書誌の取得で Google Books API を使うときは、環境変数 `ZETTELIST_GOOGLE_BOOKS_KEY` にキーを設定する (未設定または空のときは Google Books を飛ばす)。
 - `--backup`: main を `backup.repo` に書き出して commit する。成功すると `{"ok": true}`。`backup.repo` が未設定だと `permanent` のエラー (終了コード 1)。
 - `--worker`: 待ち行列を処理する worker。書き込み、昇格、マージ、やり直しのあとに zl が自動で起動するので、エージェントは呼ばない。
 

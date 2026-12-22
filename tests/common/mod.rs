@@ -90,11 +90,11 @@ impl TestServer {
             .expect("omnigraph-server を起動できません");
         let url = format!("http://{bind}");
         let mut server = TestServer { _dir: dir, child, state, home, url };
-        server.wait_healthy();
+        server.wait_ready();
         server
     }
 
-    fn wait_healthy(&mut self) {
+    fn wait_ready(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(30);
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(2)))
@@ -102,7 +102,7 @@ impl TestServer {
             .build()
             .into();
         loop {
-            if let Ok(r) = agent.get(&format!("{}/healthz", self.url)).call() {
+            if let Ok(r) = agent.get(&format!("{}/readyz", self.url)).call() {
                 if r.status() == 200 {
                     return;
                 }
@@ -111,7 +111,7 @@ impl TestServer {
                 panic!("omnigraph-server が先に終了しました: {status}");
             }
             if Instant::now() > deadline {
-                panic!("omnigraph-server が 30 秒以内に healthz に答えません");
+                panic!("omnigraph-server が 30 秒以内に readyz に答えません");
             }
             std::thread::sleep(Duration::from_millis(100));
         }

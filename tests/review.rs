@@ -9,7 +9,10 @@ use zettelist::notes::{promote, write_note, NewNote, NoteKind};
 use zettelist::omnigraph::Omnigraph;
 use zettelist::propose::ensure_review;
 use zettelist::queue::{Job, Queue};
-use zettelist::review::{apply, hubs, list_proposals, rehub, unrehub, Decision, HubSummary, Proposal, ReviewState, Summary};
+use zettelist::review::{
+    apply, decide, hubs, list_proposals, rehub, unrehub, Decision, HubSummary, Proposal, ReviewState, Summary,
+};
+use zettelist::sources::{self, Field, SourceRow};
 
 fn at(h: u32, m: u32) -> DateTime<Local> {
     Local.with_ymd_and_hms(2026, 11, 20, h, m, 0).unwrap()
@@ -138,7 +141,7 @@ fn apply_merges_adopted_and_drops_rejected() {
     save_decisions(&state_path(&s), vec![(&p1, adopt()), (&p2, Decision::Reject)]);
 
     let summary = apply(&og, &state_path(&s), &queue).unwrap();
-    assert_eq!(summary, Summary { links: 1, hubs: 0 });
+    assert_eq!(summary, Summary { links: 1, hubs: 0, sources: 0 });
     assert_eq!(links(&og, "main"), [(a.clone(), b.clone(), None)]);
     assert!(list_proposals(&og).unwrap().is_empty());
     // 判断は片付く
@@ -294,9 +297,11 @@ fn hub_proposal_is_adopted_and_counted() {
 
 #[test]
 fn summary_message_skips_zero() {
-    assert_eq!(Summary { links: 3, hubs: 0 }.message(), "merge: links 3");
-    assert_eq!(Summary { links: 3, hubs: 1 }.message(), "merge: links 3, hub 1");
-    assert_eq!(Summary { links: 0, hubs: 0 }.message(), "merge");
+    assert_eq!(Summary { links: 3, hubs: 0, sources: 0 }.message(), "merge: links 3");
+    assert_eq!(Summary { links: 3, hubs: 1, sources: 0 }.message(), "merge: links 3, hub 1");
+    assert_eq!(Summary { links: 2, hubs: 0, sources: 1 }.message(), "merge: sources 1, links 2");
+    assert_eq!(Summary { links: 0, hubs: 0, sources: 1 }.message(), "merge: sources 1");
+    assert_eq!(Summary { links: 0, hubs: 0, sources: 0 }.message(), "merge");
 }
 
 #[test]
@@ -479,7 +484,7 @@ fn apply_survives_permanent_deleted_on_main() {
     delete_on_main(&og, "Permanent", &c);
 
     let summary = apply(&og, &state_path(&s), &queue).unwrap();
-    assert_eq!(summary, Summary { links: 1, hubs: 0 });
+    assert_eq!(summary, Summary { links: 1, hubs: 0, sources: 0 });
     assert_eq!(links(&og, "main"), [(a.clone(), b.clone(), None)]);
     assert!(list_proposals(&og).unwrap().is_empty());
     // 2 回目も通る
@@ -533,7 +538,7 @@ fn apply_survives_permanent_recreated_with_same_slug() {
 
     // エッジは slug で結ばれるので、作り直したノードに付く (orphan_edge にならない)
     let summary = apply(&og, &state_path(&s), &queue).unwrap();
-    assert_eq!(summary, Summary { links: 1, hubs: 0 });
+    assert_eq!(summary, Summary { links: 1, hubs: 0, sources: 0 });
     assert_eq!(links(&og, "main"), [(a, c, None)]);
 }
 
@@ -690,4 +695,171 @@ fn hubs_are_sorted_by_title() {
             HubSummary { slug: "h-b".to_string(), title: "B ハブ".to_string() },
         ]
     );
+}
+
+/// main に仮の Source (slug 空) とそれを指す Literature を作る。
+fn provisional_source(og: &Omnigraph, raw: &str, minute: u32) -> (String, String) {
+    let w = write_note(
+        og,
+        &NewNote { body: format!("{raw} のメモ"), source: Some(raw.to_string()), locator: None, created: at(10, minute) },
+    )
+    .unwrap();
+    let id = match zettelist::source_ref::SourceRef::parse(raw) {
+        zettelist::source_ref::SourceRef::Id(id) => id,
+        zettelist::source_ref::SourceRef::Slug(_) => panic!("expected raw id: {raw}"),
+    };
+    (id, w.slug)
+}
+
+/// review に取得済みの Source を書く。
+fn propose_source(og: &Omnigraph, id: &str, slug: &str, title: &str, author: Option<&str>, year: Option<i32>) -> SourceRow {
+    ensure_review(og).unwrap();
+    let base = sources::read(og, "main", id).unwrap().unwrap();
+    let row = SourceRow {
+        id: base.id,
+        slug: slug.to_string(),
+        title: title.to_string(),
+        author: author.map(String::from),
+        year,
+        kind: "book".to_string(),
+        url: base.url,
+        input: base.input,
+        provenance: r#"{"title":"NDL","slug":"rule"}"#.to_string(),
+        accessed: base.accessed,
+    };
+    og.load("review", &[row.line()]).unwrap();
+    row
+}
+
+#[test]
+fn source_proposals_come_first_and_include_provisional_ones() {
+    let s = TestServer::start();
+    let og = s.og();
+    let a = permanent(&og, "A", 0);
+    let b = permanent(&og, "B", 1);
+    let link = propose_link(&og, &a, &b, 0.9);
+    let (id_a, _) = provisional_source(&og, "978-4-7741-4204-3", 2);
+    let (id_b, _) = provisional_source(&og, "978-4-0000-0000-1", 3);
+    let row_a = propose_source(&og, &id_a, "yamamoto2010", "Webを支える技術", Some("山本陽平"), Some(2010));
+
+    let got = list_proposals(&og).unwrap();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(got[0], Proposal::Source { row: row_a, changed: true });
+    assert_eq!(got[0].key(), format!("source:{id_a}"));
+    match &got[1] {
+        Proposal::Source { row, changed } => {
+            assert_eq!(row.id, id_b);
+            assert!(!changed);
+        }
+        other => panic!("expected provisional source, got {other:?}"),
+    }
+    assert_eq!(got[2], link);
+}
+
+#[test]
+fn adopting_source_without_slug_is_invalid() {
+    let s = TestServer::start();
+    let og = s.og();
+    let (id_b, _) = provisional_source(&og, "978-4-0000-0000-1", 0);
+    let path = state_path(&s);
+    let lock = path.with_file_name("review.lock");
+
+    let err = decide(&og, &path, &lock, &format!("source:{id_b}"), Some(adopt())).unwrap_err();
+    assert!(matches!(err, zettelist::error::Error::Invalid(ref m) if m.contains("slug")), "{err:?}");
+    assert_eq!(ReviewState::load(&path).unwrap(), ReviewState::default());
+}
+
+#[test]
+fn rejecting_source_is_invalid() {
+    let s = TestServer::start();
+    let og = s.og();
+    let (id_a, _) = provisional_source(&og, "978-4-7741-4204-3", 0);
+    propose_source(&og, &id_a, "yamamoto2010", "Webを支える技術", Some("山本陽平"), Some(2010));
+    let path = state_path(&s);
+    let lock = path.with_file_name("review.lock");
+
+    let err = decide(&og, &path, &lock, &format!("source:{id_a}"), Some(Decision::Reject)).unwrap_err();
+    assert!(matches!(err, zettelist::error::Error::Invalid(ref m) if m.contains("rejected")), "{err:?}");
+    assert_eq!(ReviewState::load(&path).unwrap(), ReviewState::default());
+}
+
+#[test]
+fn apply_merges_adopted_sources_and_keeps_undecided_ones_on_review() {
+    let s = TestServer::start();
+    let og = s.og();
+    let queue = Queue::open(s.state_dir()).unwrap();
+    let (id_a, _) = provisional_source(&og, "978-4-7741-4204-3", 0);
+    let (id_c, _) = provisional_source(&og, "978-4-0000-0000-2", 1);
+    let row_a = propose_source(&og, &id_a, "yamamoto2010", "Webを支える技術", Some("山本陽平"), Some(2010));
+    let row_c = propose_source(&og, &id_c, "suzuki2019", "ノートの技法", Some("鈴木一郎"), Some(2019));
+    let path = state_path(&s);
+    let lock = path.with_file_name("review.lock");
+    decide(&og, &path, &lock, &format!("source:{id_a}"), Some(adopt())).unwrap();
+
+    let summary = apply(&og, &path, &queue).unwrap();
+    assert_eq!(summary, Summary { links: 0, hubs: 0, sources: 1 });
+    assert_eq!(summary.message(), "merge: sources 1");
+    assert_eq!(sources::read(&og, "main", &id_a).unwrap().unwrap(), row_a);
+    assert_eq!(sources::read(&og, "main", &id_c).unwrap().unwrap().slug, "");
+    assert_eq!(sources::read(&og, "review", &id_c).unwrap().unwrap(), row_c);
+    assert_eq!(list_proposals(&og).unwrap(), vec![Proposal::Source { row: row_c, changed: true }]);
+}
+
+#[test]
+fn edit_sets_field_and_marks_user() {
+    let s = TestServer::start();
+    let og = s.og();
+    let (id_a, _) = provisional_source(&og, "978-4-7741-4204-3", 0);
+    let (id_b, _) = provisional_source(&og, "978-4-0000-0000-1", 1);
+    og.load(
+        "main",
+        &[json!({"type":"Source","data":{
+            "id":"isbn:9784999999999","slug":"taken2019","title":"既存の本",
+            "kind":"book","input":"978-4-9999-9999-9","provenance":"{}"
+        }})],
+    )
+    .unwrap();
+    propose_source(&og, &id_a, "yamamoto2010", "Webを支える技術", Some("山本陽平"), Some(2010));
+    let lock = state_path(&s).with_file_name("review.lock");
+
+    sources::edit(&og, &lock, &id_a, Field::Slug, "suzuki2019").unwrap();
+    let updated = sources::read(&og, "review", &id_a).unwrap().unwrap();
+    assert_eq!(updated.slug, "suzuki2019");
+    assert_eq!(updated.provenance().get("slug").map(String::as_str), Some("user"));
+
+    let err = sources::edit(&og, &lock, &id_a, Field::Year, "20x9").unwrap_err();
+    assert!(matches!(err, zettelist::error::Error::Invalid(_)), "{err:?}");
+
+    let err = sources::edit(&og, &lock, &id_a, Field::Slug, "taken2019").unwrap_err();
+    assert!(matches!(err, zettelist::error::Error::Invalid(_)), "{err:?}");
+
+    let err = sources::edit(&og, &lock, &id_a, Field::Slug, "Bad Slug").unwrap_err();
+    assert!(matches!(err, zettelist::error::Error::Invalid(_)), "{err:?}");
+
+    // review に変更がない仮の Source (B) への edit
+    sources::edit(&og, &lock, &id_b, Field::Title, "手入力の本").unwrap();
+    let updated_b = sources::read(&og, "review", &id_b).unwrap().unwrap();
+    assert_eq!(updated_b.title, "手入力の本");
+    assert_eq!(updated_b.provenance().get("title").map(String::as_str), Some("user"));
+}
+
+#[test]
+fn source_deleted_on_main_drops_its_proposal_and_decision() {
+    let s = TestServer::start();
+    let og = s.og();
+    let queue = Queue::open(s.state_dir()).unwrap();
+    let (id_a, lit_slug) = provisional_source(&og, "978-4-7741-4204-3", 0);
+    propose_source(&og, &id_a, "yamamoto2010", "Webを支える技術", Some("山本陽平"), Some(2010));
+    let path = state_path(&s);
+    let lock = path.with_file_name("review.lock");
+    decide(&og, &path, &lock, &format!("source:{id_a}"), Some(adopt())).unwrap();
+
+    // main で Literature ごと Source を消す
+    og.mutate("main", "query d($s: String) { delete Literature where slug = $s }", json!({"s": lit_slug})).unwrap();
+    og.mutate("main", "query d($id: String) { delete Source where id = $id }", json!({"id": id_a})).unwrap();
+
+    let summary = apply(&og, &path, &queue).unwrap();
+    assert_eq!(summary, Summary { links: 0, hubs: 0, sources: 0 });
+    assert!(list_proposals(&og).unwrap().is_empty());
+    assert_eq!(ReviewState::load(&path).unwrap(), ReviewState::default());
 }

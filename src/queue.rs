@@ -17,6 +17,7 @@ pub enum Job {
     Embed { kind: NoteKind, slug: String },
     Promote { slug: String },
     Backup { message: String },
+    RegisterSource { id: String },
 }
 
 impl Job {
@@ -27,6 +28,7 @@ impl Job {
             Job::Embed { .. } => "embed",
             Job::Promote { .. } => "promote",
             Job::Backup { .. } => "backup",
+            Job::RegisterSource { .. } => "register_source",
         }
     }
 }
@@ -198,6 +200,10 @@ impl Queue {
         entry.last_error = Some(error.to_string());
         write_entry(&self.failed, &entry)?;
         remove_file(&entry_path(&self.pending, &entry.id))
+    }
+
+    pub fn pending(&self) -> Result<Vec<Entry>, Error> {
+        list(&self.pending, &self.corrupt)
     }
 
     pub fn failed(&self) -> Result<Vec<Entry>, Error> {
@@ -433,5 +439,18 @@ mod tests {
         assert!(corrupt.join("00000000000000000000-2-unknown.json").exists());
         assert!(q.earliest_wait().unwrap().is_some());
         assert!(q.failed().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_lists_queued_jobs() {
+        let dir = tempdir().unwrap();
+        let q = Queue::open(dir.path()).unwrap();
+        q.push(embed("first")).unwrap();
+        q.push(Job::RegisterSource { id: "isbn:9784774142043".to_string() }).unwrap();
+
+        let pending = q.pending().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].job, embed("first"));
+        assert_eq!(pending[1].job, Job::RegisterSource { id: "isbn:9784774142043".to_string() });
     }
 }

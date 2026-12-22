@@ -1,0 +1,71 @@
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:openSearch="http://a9.com/-/spec/opensearchrss/1.0/" xmlns:dcndl="http://ndl.go.jp/dcndl/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" version="2.0">
+  <channel>
+    <title>9784774142043 - 国立国会図書館サーチ OpenSearch</title>
+    <link>https://ios-v2-prod-eks-alb.ndlsearch.ndl.go.jp/api/opensearch?isbn=9784774142043</link>
+    <description>Search results for isbn=9784774142043</description>
+    <language>ja</language>
+    <openSearch:totalResults>1</openSearch:totalResults>
+    <openSearch:startIndex>1</openSearch:startIndex>
+    <openSearch:itemsPerPage>200</openSearch:itemsPerPage>
+    <item>
+      <title>Webを支える技術 : HTTP、URI、HTML、そしてREST</title>
+      <link>https://ndlsearch.ndl.go.jp/books/R100000002-I000010835920</link>
+      <description><![CDATA[<p>技術評論社,2010,978-4-7741-4204-3<p><ul><li>タイトル：Webを支える技術 : HTTP、URI、HTML、そしてREST</li><li>タイトル（読み）：Web オ ササエル ギジュツ : HTTP URI HTML ソシテ REST</li><li>責任表示：山本陽平 著</li><li>シリーズ名：WEB+DB press plusシリーズ</li><li>シリーズ名（読み）：WEB DB press plus シリーズ</li><li>NDC(9)：547.483</li></ul>]]></description>
+      <author>山本, 陽平, 1975-,山本陽平 著</author>
+      <category>図書</category>
+      <category>紙</category>
+      <guid isPermaLink="true">https://ndlsearch.ndl.go.jp/books/R100000002-I000010835920</guid>
+      <pubDate>Mon, 31 May 2010 23:12:36 +0900</pubDate>
+      <dc:title>Webを支える技術 : HTTP、URI、HTML、そしてREST</dc:title>
+      <dcndl:titleTranscription>Web オ ササエル ギジュツ : HTTP URI HTML ソシテ REST</dcndl:titleTranscription>
+      <dc:creator>山本, 陽平, 1975-</dc:creator>
+      <dcndl:creatorTranscription>ヤマモト, ヨウヘイ, 1975-</dcndl:creatorTranscription>
+      <dcndl:seriesTitle>WEB+DB press plusシリーズ</dcndl:seriesTitle>
+      <dcndl:seriesTitleTranscription>WEB DB press plus シリーズ</dcndl:seriesTitleTranscription>
+      <dc:publisher>技術評論社</dc:publisher>
+      <dcndl:publicationPlace>JP</dcndl:publicationPlace>
+      <dc:date xsi:type="dcterms:W3CDTF">2010</dc:date>
+      <dcterms:issued>2010.5</dcterms:issued>
+      <dcndl:price>2570円</dcndl:price>
+      <dc:extent>377p</dc:extent>
+      <dc:identifier xsi:type="dcndl:ISBN">978-4-7741-4204-3</dc:identifier>
+      <dc:identifier xsi:type="dcndl:NDLBibID">000010835920</dc:identifier>
+      <dc:identifier xsi:type="dcndl:JPNO">21752283</dc:identifier>
+      <dc:identifier xsi:type="dcndl:NSMARCNO">111382400</dc:identifier>
+      <dc:subject>インターネット</dc:subject>
+      <dc:subject xsi:type="dcndl:NDLC">ND633</dc:subject>
+      <dc:subject xsi:type="dcndl:NDC9">547.483</dc:subject>
+      <dc:description>文献あり 索引あり</dc:description>
+      <rdfs:seeAlso rdf:resource="https://www.library.city.sapporo.jp/licsxp-opac/WOpacMsgNewListToTifTilDetailAction.do?tilcod=1008000270375"/>
+      <rdfs:seeAlso rdf:resource="https://www.library.pref.iwate.jp/opac/advanced-search"/>
+      <rdfs:seeAlso rdf:resource="https://www.library.fcs.ed.jp/licsxp-opac/WOpacMsgNewListToTifTilDetailAction.do?tilcod=1001102676009"/>
+      <rdfs:seeAlso rdf:resource="http://www.lib.pref.tochigi.lg.jp/winj/opac/switch-detail-iccap.do?bibid=1101645238"/>
+      <rdfs:seeAlso rdf:resource="https://www.lib.city.saitama.jp/bookdetail?num=14734&amp;ctg=1"/>
+      <rdfs:seeAlso rdf:resource="https://catalog.library.metro.tokyo.lg.jp/winj/opac/switch-detail-iccap.do?bibid=1108066664"/>
+      <rdfs:seeAlso rdf:resource="https://opac.lib.city.yokohama.lg.jp/winj/opac/switch-detail-iccap.do?bibid=1110026052"/>
+      <rdfs:seeAlso rdf:resource="https://www.library.city.kawasaki.jp/bookdetail?num=1961209&amp;ctg=1"/>
+      <rdfs:seeAlso rdf:resource="https://www.lib.sagamihara.kanagawa.jp/TOSHOW/asp/WwShousaiKen.aspx?FCode=1509474"/>
+      <rdfs:seeAlso rdf:resource="https://lib2.lib.pref.toyama.jp/opac/WOpacMsgNewListToTifTilDetailAction.do?tilcod=1000000032691"/>
+      <rdfs:seeAlso rdf:resource="https://www.tosyokan.pref.shizuoka.jp/licsxp-opac/WOpacMsgNewListToTifTilDetailAction.do?tilcod=1001010699216"/>
+      <rdfs:seeAlso rdf:resource="http://websv.aichi-pref-library.jp/winj/opac/switch-detail-iccap.do?bibid=1182330343"/>
+      <rdfs:seeAlso rdf:resource="https://www.library.city.nagoya.jp/licsxp-opac/WOpacMsgNewListToTifTilDetailAction.do?tilcod=1001010003424"/>
+      <rdfs:seeAlso rdf:resource="https://www.shiga-pref-library.jp/wo/opc_srh/srh_detail/2304020/"/>
+      <rdfs:seeAlso rdf:resource="https://www.library.pref.osaka.jp/bib/?B12547433"/>
+      <rdfs:seeAlso rdf:resource="https://www.oml.city.osaka.lg.jp/licsxp-opac/WOpacMsgNewListToTifTilDetailAction.do?tilcod=1000012056298"/>
+      <rdfs:seeAlso rdf:resource="https://opacsvr01.library.pref.nara.jp/opac/volume/572500"/>
+      <rdfs:seeAlso rdf:resource="http://www.lib.wakayama-c.ed.jp/winj/opac/switch-detail-iccap.do?bibid=1102149144"/>
+      <rdfs:seeAlso rdf:resource="https://opac.libnet.pref.okayama.jp/licsxp-opac/WOpacMsgNewListToTifTilDetailAction.do?tilcod=1009811289158"/>
+      <rdfs:seeAlso rdf:resource="https://alislibopac.bunmori.tokushima.jp/winj/opac/switch-detail-iccap.do?bibid=1103089789"/>
+      <rdfs:seeAlso rdf:resource="https://www.ehimetosyokan.jp/winj/opac/switch-detail-iccap.do?bibid=1101005145"/>
+      <rdfs:seeAlso rdf:resource="https://opac.library.kochi.jp/winj/opac/switch-detail-iccap.do?bibid=1109275527"/>
+      <rdfs:seeAlso rdf:resource="https://www2.tosyo-saga.jp/kentosyo2/opac/switch-detail-iccap.do?bibid=1101308467"/>
+      <rdfs:seeAlso rdf:resource="https://library.pref.oita.jp/winj/opac/switch-detail-iccap.do?bibid=1101743158"/>
+      <rdfs:seeAlso rdf:resource="https://www.library.pref.okinawa.jp/winj/opac/switch-detail-iccap.do?bibid=1100495586"/>
+      <rdfs:seeAlso rdf:resource="https://ndlsearch.ndl.go.jp/books/R100000002-I000010835920"/>
+      <rdfs:seeAlso rdf:resource="https://library.affrc.go.jp/api/QQ20366891"/>
+      <rdfs:seeAlso rdf:resource="https://cir.nii.ac.jp/crid/1971993809785703043"/>
+      <rdfs:seeAlso rdf:resource="https://www.books.or.jp/book-details/9784774142043"/>
+      <dc:description> 2010</dc:description>
+    </item>
+  </channel>
+</rss>

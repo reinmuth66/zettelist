@@ -4,7 +4,7 @@ use crate::config::LinkConfig;
 use crate::embed::Embedder;
 use crate::error::Error;
 use crate::notes::{get_embedding, nearest, NoteKind};
-use crate::omnigraph::Omnigraph;
+use crate::omnigraph::{MergeConflict, Omnigraph};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -25,13 +25,70 @@ pub struct Proposed {
 ///
 /// main から消えた Permanent や Hub (Studio などで消したもの) を端に持つ提案は、
 /// 取り込みが `orphan_edge` で衝突するので、先に review から消す。
+/// Source で衝突が起きた場合は main の内容で review を揃えて 1 回だけ取り込みをやり直す。
 pub fn ensure_review(og: &Omnigraph) -> Result<(), Error> {
-    if og.branches()?.iter().any(|b| b == REVIEW) {
-        drop_orphans(og)?;
-        og.statement(&format!("branch merge {MAIN} into {REVIEW}"))
-    } else {
-        og.statement(&format!("branch create {REVIEW} from {MAIN}"))
+    if !og.branches()?.iter().any(|b| b == REVIEW) {
+        return og.statement(&format!("branch create {REVIEW} from {MAIN}"));
     }
+    drop_orphans(og)?;
+    let conflicts = og.merge(MAIN, REVIEW)?;
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    resolve_source_conflicts(og, &conflicts)?;
+    let again = og.merge(MAIN, REVIEW)?;
+    if !again.is_empty() {
+        return Err(Error::Permanent(format_conflicts(&again)));
+    }
+    Ok(())
+}
+
+fn format_conflicts(conflicts: &[MergeConflict]) -> String {
+    let items: Vec<String> = conflicts
+        .iter()
+        .map(|c| format!("{} '{}' ({})", c.type_name, c.entity_id, c.kind))
+        .collect();
+    format!("merge conflicts: {}", items.join(", "))
+}
+
+fn resolve_source_conflicts(og: &Omnigraph, conflicts: &[MergeConflict]) -> Result<(), Error> {
+    let resolvable = |c: &MergeConflict| {
+        c.type_name == "Source" && matches!(c.kind.as_str(), "divergent_update" | "delete_vs_update")
+    };
+    if !conflicts.iter().all(resolvable) {
+        return Err(Error::Permanent(format_conflicts(conflicts)));
+    }
+    for c in conflicts {
+        match c.kind.as_str() {
+            "divergent_update" => sync_source_from_main(og, &c.entity_id)?,
+            "delete_vs_update" => delete_source_in_review(og, &c.entity_id)?,
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+/// main 側の Source の全項目を review に書き戻す。
+fn sync_source_from_main(og: &Omnigraph, id: &str) -> Result<(), Error> {
+    let row = crate::sources::read(og, MAIN, id)?
+        .ok_or_else(|| Error::Permanent(format!("Source '{id}' is missing on {MAIN}")))?;
+    og.load(REVIEW, &[row.line()])
+}
+
+/// review から、指定の Source を指す Literature とその Source を消す。
+fn delete_source_in_review(og: &Omnigraph, id: &str) -> Result<(), Error> {
+    let lits = og.query(
+        REVIEW,
+        "query q($id: String) { match { $s: Source { id: $id } $l: Literature $l cites $s } \
+         return { $l.slug as slug } }",
+        json!({ "id": id }),
+    )?;
+    for r in lits {
+        if let Some(slug) = r.get("slug").and_then(Value::as_str) {
+            og.mutate(REVIEW, "query d($s: String) { delete Literature where slug = $s }", json!({ "s": slug }))?;
+        }
+    }
+    og.mutate(REVIEW, "query d($id: String) { delete Source where id = $id }", json!({ "id": id }))
 }
 
 /// review にあって main にない Permanent と Hub に触れる Links と Includes を、review から消す。
