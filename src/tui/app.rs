@@ -8,7 +8,7 @@ use crate::sources::{FetchState, Field};
 use crate::tui::draft;
 use crate::tui::input::LineInput;
 use crate::tui::keys::{Action, Keymap, Resolved, Screen};
-use crate::tui::store::{BgResult, InboxSnapshot, Store};
+use crate::tui::store::{BgResult, InboxSnapshot, ReviewSnapshot, Store};
 use crate::tui::theme::Theme;
 use chrono::{DateTime, Local, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -177,6 +177,9 @@ pub struct App {
     review_notes: HashMap<String, Note>,
     review_notes_pending: HashSet<String>,
     review_generation: u64,
+    review_loaded: bool,
+    review_reload_pending: bool,
+    review_focus_key: Option<String>,
     saving: usize,
     /// 保存に失敗して、まだ欄に戻せていないメモと、そのエラー
     failed_writes: VecDeque<(NewNote, String)>,
@@ -228,6 +231,9 @@ impl App {
             review_notes: HashMap::new(),
             review_notes_pending: HashSet::new(),
             review_generation: 0,
+            review_loaded: false,
+            review_reload_pending: false,
+            review_focus_key: None,
             saving: 0,
             failed_writes: VecDeque::new(),
             quit_pending: false,
@@ -421,7 +427,13 @@ impl App {
         !self.similar_pending.is_empty()
             || !self.review_notes_pending.is_empty()
             || self.inbox_reload_pending
+            || self.review_reload_pending
             || self.saving > 0
+    }
+
+    /// 初めてレビュー画面を開いて一覧の読み込みを待っている間 true。
+    pub fn is_review_loading(&self) -> bool {
+        !self.review_loaded && self.review_reload_pending
     }
 
     /// 裏で書き込み中のメモがあるか。
@@ -488,6 +500,17 @@ impl App {
                         self.inbox_reload_pending = false;
                         match result {
                             Ok(snapshot) => self.apply_inbox_snapshot(snapshot),
+                            Err(e) => self.record_error(e.to_string()),
+                        }
+                        changed = true;
+                    }
+                    BgResult::ReviewReload { generation, result } => {
+                        if generation != self.review_generation {
+                            continue;
+                        }
+                        self.review_reload_pending = false;
+                        match result {
+                            Ok(snapshot) => self.apply_review_snapshot(snapshot),
                             Err(e) => self.record_error(e.to_string()),
                         }
                         changed = true;
@@ -736,6 +759,7 @@ impl App {
                 self.screen = Screen::Review;
                 self.show_help = false;
                 self.review_cursor = 0;
+                self.review_focus_key = None;
                 self.review_undo.clear();
                 self.review_redo.clear();
                 self.review_reason = None;
@@ -962,38 +986,41 @@ impl App {
 
     pub fn reload_review(&mut self) {
         self.review_generation = self.review_generation.wrapping_add(1);
+        self.review_reload_pending = true;
         self.review_notes_pending.clear();
         self.store.clear_pending_review_notes();
         self.detail_scroll.set(0);
-        match self.store.proposals() {
-            Ok((props, state)) => {
-                self.review_count = props.len();
-                self.proposals = props;
-                self.review_decisions = state.decisions;
-                if self.proposals.is_empty() {
-                    self.review_cursor = 0;
-                } else {
-                    self.review_cursor = self.review_cursor.min(self.proposals.len() - 1);
-                }
-            }
-            Err(e) => {
-                self.proposals.clear();
-                self.review_decisions.clear();
-                self.review_cursor = 0;
-                self.record_error(e.to_string());
-            }
-        }
-        match self.store.hubs() {
-            Ok(hubs) => self.hubs = hubs,
-            Err(e) => self.record_error(e.to_string()),
-        }
-        match self.store.fetch_states() {
-            Ok(states) => self.fetch_states = states,
-            Err(e) => self.record_error(e.to_string()),
-        }
-        self.ensure_review_notes();
-        self.prefetch_review_notes();
+        self.store.request_review_reload(self.review_generation);
         self.poll_background();
+    }
+
+    fn apply_review_snapshot(&mut self, snapshot: ReviewSnapshot) {
+        let target_key = self
+            .review_focus_key
+            .take()
+            .or_else(|| self.current_proposal().map(Proposal::key));
+        self.review_loaded = true;
+        self.review_count = snapshot.proposals.len();
+        self.proposals = snapshot.proposals;
+        self.review_decisions = snapshot.state.decisions;
+        self.hubs = snapshot.hubs;
+        self.fetch_states = snapshot.fetch_states;
+        if self.proposals.is_empty() {
+            self.review_cursor = 0;
+            self.detail_scroll.set(0);
+        } else if let Some(pos) = target_key
+            .as_deref()
+            .and_then(|key| self.proposals.iter().position(|p| p.key() == key))
+        {
+            self.review_cursor = pos;
+        } else {
+            self.review_cursor = self.review_cursor.min(self.proposals.len() - 1);
+            self.detail_scroll.set(0);
+        }
+        if self.screen == Screen::Review {
+            self.ensure_review_notes();
+            self.prefetch_review_notes();
+        }
     }
 
     fn ensure_review_notes(&mut self) {
@@ -1411,14 +1438,8 @@ impl App {
                 match self.store.edit_source(&id, field, &value) {
                     Ok(()) => {
                         self.source_edit = None;
+                        self.review_focus_key = Some(format!("source:{id}"));
                         self.reload_review();
-                        if let Some(pos) = self
-                            .proposals
-                            .iter()
-                            .position(|p| matches!(p, Proposal::Source { row, .. } if row.id == id))
-                        {
-                            self.review_cursor = pos;
-                        }
                     }
                     Err(Error::Invalid(msg)) => {
                         self.set_error(msg);
@@ -2816,7 +2837,7 @@ mod tests {
 
         app.on_key(key('a'));
         assert_eq!(app.message(), Some("提案 'link:a:b' はありません"));
-        assert!(store.borrow().calls.iter().any(|c| c == "proposals"));
+        assert!(store.borrow().calls.iter().any(|c| c == "review_reload"));
     }
 
     #[test]
@@ -3206,6 +3227,13 @@ mod tests {
         assert!(app.has_pending_loads());
         assert!(app.review_note("a").is_none());
 
+        // 1 回目でレビュー一覧が届き、ノートの読み込みが積まれる
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert!(app.has_pending_loads());
+        assert!(app.review_note("a").is_none());
+
+        // 2 回目でノートが届く
         store.borrow_mut().flush_background();
         assert!(app.poll_background());
         assert!(!app.has_pending_loads());
@@ -3466,7 +3494,7 @@ mod tests {
                 "yamamoto2010b".to_string()
             ))
         );
-        assert!(st.calls.iter().any(|c| c == "proposals"));
+        assert!(st.calls.iter().any(|c| c == "review_reload"));
         assert!(!st.calls.iter().any(|c| c == "decide"));
         assert!(app.current_decision().is_none());
     }
@@ -3529,5 +3557,164 @@ mod tests {
                 "https://books.google.com/books?vid=ISBN9784774142043".to_string()
             ))
         );
+    }
+
+    fn render_screen(app: &App, width: u16, height: u16) -> String {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::tui::view::draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn opening_review_reloads_in_background_and_shows_loading_first() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = review_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        store.borrow_mut().flush_background();
+        app.poll_background();
+        store.borrow_mut().calls.clear();
+
+        // 初めて r を押した直後は同期の proposals を呼ばず、Loading... を出す
+        app.on_key(key('r'));
+        assert!(!store.borrow().calls.iter().any(|c| c == "proposals"));
+        assert!(store.borrow().calls.iter().any(|c| c == "review_reload"));
+        assert!(app.has_pending_loads());
+        let first = render_screen(&app, 100, 20);
+        assert!(first.contains("Loading..."), "{first}");
+        assert!(!first.contains("No proposals"), "{first}");
+
+        // 結果が届くと一覧が出る (さらにノートの先読みも届く)
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert_eq!(app.proposals().len(), 3);
+        store.borrow_mut().flush_background();
+        app.poll_background();
+        let loaded = render_screen(&app, 100, 20);
+        assert!(!loaded.contains("Loading..."), "{loaded}");
+        assert!(loaded.contains("review 3"), "{loaded}");
+
+        // 一度戻ってから再度 r を押すと、届く前から前回の一覧が出ている
+        app.on_key(key('q'));
+        store.borrow_mut().flush_background();
+        app.poll_background();
+        {
+            let mut st = store.borrow_mut();
+            st.calls.clear();
+            st.proposals = vec![Proposal::Link {
+                from: "c".into(),
+                to: "a".into(),
+                similarity: 0.95,
+            }];
+        }
+
+        app.on_key(key('r'));
+        assert!(!store.borrow().calls.iter().any(|c| c == "proposals"));
+        assert!(store.borrow().calls.iter().any(|c| c == "review_reload"));
+        let cached = render_screen(&app, 100, 20);
+        assert!(!cached.contains("Loading..."), "{cached}");
+        assert!(cached.contains("review 3"), "{cached}");
+
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert_eq!(app.proposals().len(), 1);
+    }
+
+    #[test]
+    fn stale_review_reload_result_is_ignored() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = review_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        store.borrow_mut().flush_background();
+        app.poll_background();
+
+        // 1 回目の r で生成された結果を古い世代として退避する
+        store.borrow_mut().proposals = vec![Proposal::Link {
+            from: "old".into(),
+            to: "b".into(),
+            similarity: 0.5,
+        }];
+        app.on_key(key('r'));
+        let stale = std::mem::take(&mut store.borrow_mut().pending_bg);
+
+        // 2 回目の読み直し (新しい世代)
+        store.borrow_mut().proposals = vec![Proposal::Link {
+            from: "new".into(),
+            to: "b".into(),
+            similarity: 0.9,
+        }];
+        app.reload_review();
+
+        // 古い世代の結果を先に届けても無視される
+        store.borrow_mut().ready_bg.extend(stale);
+        assert!(!app.poll_background());
+        assert!(app.proposals().is_empty());
+        assert!(app.has_pending_loads());
+
+        // 新しい世代の結果が届くと反映される
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert_eq!(app.proposals().len(), 1);
+        assert_eq!(app.proposals()[0].key(), "link:new:b");
+    }
+
+    #[test]
+    fn review_reload_keeps_cursor_by_proposal_key() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = review_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        store.borrow_mut().flush_background();
+        app.poll_background();
+
+        app.on_key(key('r'));
+        store.borrow_mut().flush_background();
+        app.poll_background();
+
+        // 3 件目 (hub:hub1:a) に合わせる
+        app.on_key(key('n'));
+        app.on_key(key('n'));
+        assert_eq!(app.review_cursor(), 2);
+        assert_eq!(app.current_proposal().unwrap().key(), "hub:hub1:a");
+
+        // 並びが変わっても同じ提案を指す
+        store.borrow_mut().proposals.reverse();
+        app.reload_review();
+        store.borrow_mut().flush_background();
+        app.poll_background();
+        assert_eq!(app.review_cursor(), 0);
+        assert_eq!(app.current_proposal().unwrap().key(), "hub:hub1:a");
+
+        // 末尾に移してから、その提案が消えた一覧が届くと範囲内に収まる
+        app.on_key(key('n'));
+        app.on_key(key('n'));
+        assert_eq!(app.review_cursor(), 2);
+        store.borrow_mut().proposals.pop();
+        app.reload_review();
+        store.borrow_mut().flush_background();
+        app.poll_background();
+        assert_eq!(app.review_cursor(), 1);
     }
 }

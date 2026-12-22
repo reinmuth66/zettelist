@@ -863,3 +863,63 @@ fn source_deleted_on_main_drops_its_proposal_and_decision() {
     assert!(list_proposals(&og).unwrap().is_empty());
     assert_eq!(ReviewState::load(&path).unwrap(), ReviewState::default());
 }
+
+#[test]
+fn list_proposals_combines_sources_links_and_hubs_in_order() {
+    let s = TestServer::start();
+    let og = s.og();
+    let a = permanent(&og, "A", 0);
+    let b = permanent(&og, "B", 1);
+    let c = permanent(&og, "C", 2);
+    og.load(
+        "main",
+        &[
+            json!({"type":"Hub","data":{"slug":"hub-b","title":"B"}}),
+            json!({"type":"Hub","data":{"slug":"hub-a","title":"A"}}),
+        ],
+    )
+    .unwrap();
+    let (id_b, _) = provisional_source(&og, "978-4-7741-4204-3", 3);
+    let (id_a, _) = provisional_source(&og, "978-4-0000-0000-1", 4);
+    let (id_c, _) = provisional_source(&og, "978-4-0000-0000-2", 5);
+    let row_b = propose_source(&og, &id_b, "yamamoto2010", "Webを支える技術", Some("山本陽平"), Some(2010));
+    let row_a = propose_source(&og, &id_a, "sato2020", "最初の本", Some("佐藤"), Some(2020));
+    let link_low = propose_link(&og, &a, &b, 0.6);
+    let link_high = propose_link(&og, &b, &c, 0.9);
+    let hub_b = propose_hub(&og, "hub-b", &a);
+    let hub_a = propose_hub(&og, "hub-a", &b);
+
+    let got = list_proposals(&og).unwrap();
+    assert_eq!(got.len(), 7, "{got:?}");
+    // 出典: changed == true が先 (id 順)、次に changed == false
+    assert_eq!(got[0], Proposal::Source { row: row_a, changed: true });
+    assert_eq!(got[1], Proposal::Source { row: row_b, changed: true });
+    assert!(matches!(&got[2], Proposal::Source { row, changed: false } if row.id == id_c));
+    // リンク: 近い順
+    assert_eq!(got[3], link_high);
+    assert_eq!(got[4], link_low);
+    // Hub: (hub, note) 順
+    assert_eq!(got[5], hub_a);
+    assert_eq!(got[6], hub_b);
+}
+
+#[test]
+fn list_proposals_without_review_branch_returns_only_provisional_sources() {
+    let s = TestServer::start();
+    let og = s.og();
+    og.load(
+        "main",
+        &[json!({"type":"Source","data":{
+            "id":"isbn:9784999999999","slug":"registered2020","title":"登録済み",
+            "kind":"book","input":"978-4-9999-9999-9","provenance":"{}"
+        }})],
+    )
+    .unwrap();
+    let (id_b, _) = provisional_source(&og, "978-4-7741-4204-3", 0);
+    let (id_a, _) = provisional_source(&og, "978-4-0000-0000-1", 1);
+
+    let got = list_proposals(&og).unwrap();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(matches!(&got[0], Proposal::Source { row, changed: false } if row.id == id_a));
+    assert!(matches!(&got[1], Proposal::Source { row, changed: false } if row.id == id_b));
+}

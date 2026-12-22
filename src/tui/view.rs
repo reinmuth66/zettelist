@@ -371,7 +371,12 @@ fn draw_inbox_detail(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
     let Some(prop) = app.current_proposal() else {
-        draw_placeholder(frame, app, area, "No proposals");
+        let text = if app.is_review_loading() {
+            "Loading..."
+        } else {
+            "No proposals"
+        };
+        draw_placeholder(frame, app, area, text);
         return;
     };
 

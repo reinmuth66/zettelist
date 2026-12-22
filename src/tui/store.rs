@@ -20,12 +20,25 @@ pub struct InboxSnapshot {
     pub failed_count: usize,
 }
 
+/// バックグラウンドで読み直したレビュー画面の一覧と状態。
+#[derive(Debug)]
+pub struct ReviewSnapshot {
+    pub proposals: Vec<Proposal>,
+    pub state: ReviewState,
+    pub hubs: Vec<HubSummary>,
+    pub fetch_states: HashMap<String, FetchState>,
+}
+
 /// バックグラウンド取得の結果。
 #[derive(Debug)]
 pub enum BgResult {
     InboxReload {
         generation: u64,
         result: Result<InboxSnapshot, Error>,
+    },
+    ReviewReload {
+        generation: u64,
+        result: Result<ReviewSnapshot, Error>,
     },
     SimilarPermanent {
         generation: u64,
@@ -65,6 +78,8 @@ pub trait Store {
     fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error>;
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error>;
     fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error>;
+    /// レビュー画面の提案一覧・判断・Hub・書誌取得状態を裏で読み直す。結果は `poll_background` の `BgResult::ReviewReload` で返る。
+    fn request_review_reload(&mut self, generation: u64);
     fn request_review_note(&mut self, generation: u64, slug: &str, urgent: bool);
     fn clear_pending_review_notes(&mut self);
     fn poll_background(&mut self) -> Vec<BgResult>;
@@ -86,6 +101,9 @@ enum BgRequest {
     InboxReload {
         generation: u64,
     },
+    ReviewReload {
+        generation: u64,
+    },
     SimilarPermanent {
         generation: u64,
         kind: NoteKind,
@@ -104,6 +122,10 @@ impl BgRequest {
         let err = || Error::Permanent("background worker stopped unexpectedly".to_string());
         match self {
             BgRequest::InboxReload { generation } => BgResult::InboxReload {
+                generation,
+                result: Err(err()),
+            },
+            BgRequest::ReviewReload { generation } => BgResult::ReviewReload {
                 generation,
                 result: Err(err()),
             },
@@ -135,6 +157,7 @@ struct WorkQueue {
     in_flight: Option<BgRequest>,
     writes: VecDeque<NewNote>,
     inbox_reload: Option<u64>,
+    review_reload: Option<u64>,
     urgent_similar: Option<(u64, NoteKind, String, Option<Vec<f32>>)>,
     urgent_notes: VecDeque<(u64, String)>,
     prefetch: VecDeque<BgRequest>,
@@ -148,6 +171,9 @@ impl WorkQueue {
         }
         if let Some(generation) = self.inbox_reload.take() {
             return Some(BgRequest::InboxReload { generation });
+        }
+        if let Some(generation) = self.review_reload.take() {
+            return Some(BgRequest::ReviewReload { generation });
         }
         if let Some((generation, kind, slug, embedding)) = self.urgent_similar.take() {
             return Some(BgRequest::SimilarPermanent {
@@ -187,6 +213,22 @@ impl BgWorker {
                     })
                 })();
                 BgResult::InboxReload { generation, result }
+            }
+            BgRequest::ReviewReload { generation } => {
+                let result = (|| -> Result<ReviewSnapshot, Error> {
+                    let proposals = review::list_proposals(&og)?;
+                    let state = ReviewState::load(&paths.review_json())?;
+                    let hubs = review::hubs(&og)?;
+                    let fetch_states = Queue::open(&paths.state)
+                        .and_then(|queue| sources::fetch_states(&queue))?;
+                    Ok(ReviewSnapshot {
+                        proposals,
+                        state,
+                        hubs,
+                        fetch_states,
+                    })
+                })();
+                BgResult::ReviewReload { generation, result }
             }
             BgRequest::SimilarPermanent {
                 generation,
@@ -268,6 +310,13 @@ impl BgWorker {
         let (lock, cvar) = &*self.queue;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.inbox_reload = Some(generation);
+        cvar.notify_one();
+    }
+
+    fn request_review_reload(&self, generation: u64) {
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.review_reload = Some(generation);
         cvar.notify_one();
     }
 
@@ -386,6 +435,7 @@ impl Drop for BgWorker {
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             // 読み出しは捨てる。書き込みは worker が済ませてから終わる (メモを失わないため)
             q.inbox_reload = None;
+            q.review_reload = None;
             q.urgent_similar = None;
             q.urgent_notes.clear();
             q.prefetch.clear();
@@ -461,6 +511,10 @@ impl Store for CtxStore {
         let props = review::list_proposals(&self.ctx.og)?;
         let state = ReviewState::load(&self.ctx.paths.review_json())?;
         Ok((props, state))
+    }
+
+    fn request_review_reload(&mut self, generation: u64) {
+        self.bg.request_review_reload(generation);
     }
 
     fn request_review_note(&mut self, generation: u64, slug: &str, urgent: bool) {
@@ -690,6 +744,16 @@ impl Store for FakeStore {
         Ok((self.proposals.clone(), self.review_state.clone()))
     }
 
+    fn request_review_reload(&mut self, generation: u64) {
+        let result = self.check_err("review_reload").map(|()| ReviewSnapshot {
+            proposals: self.proposals.clone(),
+            state: self.review_state.clone(),
+            hubs: self.hubs.clone(),
+            fetch_states: self.fetch_states.clone(),
+        });
+        self.push_bg(BgResult::ReviewReload { generation, result });
+    }
+
     fn request_review_note(&mut self, generation: u64, slug: &str, _urgent: bool) {
         let result = self.check_err("note").and_then(|()| {
             self.notes
@@ -852,6 +916,7 @@ impl Store for std::rc::Rc<std::cell::RefCell<FakeStore>> {
     fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> { self.borrow_mut().promote(from, title, body) }
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error> { self.borrow_mut().delete(notes) }
     fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error> { self.borrow_mut().proposals() }
+    fn request_review_reload(&mut self, generation: u64) { self.borrow_mut().request_review_reload(generation) }
     fn request_review_note(&mut self, generation: u64, slug: &str, urgent: bool) {
         self.borrow_mut().request_review_note(generation, slug, urgent);
     }
@@ -936,9 +1001,10 @@ mod tests {
         worker.request_inbox_reload(1);
         worker.request_similar_permanent(2, NoteKind::Fleeting, "s1".into(), None, true);
         worker.request_review_note(3, "p1".into(), true);
+        worker.request_review_reload(4);
 
         let after = worker.poll();
-        assert_eq!(after.len(), 4);
+        assert_eq!(after.len(), 5);
         assert!(after.iter().any(|r| matches!(
             r,
             BgResult::Write { note, result: Err(Error::Permanent(_)) } if note.body == "third"
@@ -954,6 +1020,10 @@ mod tests {
         assert!(after.iter().any(|r| matches!(
             r,
             BgResult::ReviewNote { generation: 3, slug, result: Err(Error::Permanent(_)) } if slug == "p1"
+        )));
+        assert!(after.iter().any(|r| matches!(
+            r,
+            BgResult::ReviewReload { generation: 4, result: Err(Error::Permanent(_)) }
         )));
     }
 
@@ -989,6 +1059,9 @@ mod tests {
         }
         fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error> { self.inner.delete(notes) }
         fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error> { self.inner.proposals() }
+        fn request_review_reload(&mut self, generation: u64) {
+            self.bg.request_review_reload(generation);
+        }
         fn request_review_note(&mut self, generation: u64, slug: &str, urgent: bool) {
             self.bg.request_review_note(generation, slug.to_string(), urgent);
         }

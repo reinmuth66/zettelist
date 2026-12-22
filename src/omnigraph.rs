@@ -152,6 +152,20 @@ impl Omnigraph {
         Ok(rows_of(&out)?.into_iter().filter_map(|r| r.get("name").and_then(Value::as_str).map(String::from)).collect())
     }
 
+    /// `branch diff <from> --into <into> --json` の `changes` を返す。
+    /// ブランチがない (404 / `not_found`) ときは `Ok(None)`。
+    pub fn branch_diff(&self, from: &str, into: &str) -> Result<Option<Vec<Value>>, Error> {
+        let out = self.run_raw("branch", &["diff", from, "--into", into, "--json"])?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if out.status.success() {
+            return Ok(Some(changes_of(&stdout)?));
+        }
+        if is_not_found(&stdout) {
+            return Ok(None);
+        }
+        Err(classify(&out))
+    }
+
     /// ブランチ全体を JSONL で書き出す (ノードとエッジが 1 行ずつ)。
     pub fn export(&self, branch: &str) -> Result<String, Error> {
         self.run("export", &["--branch", branch])
@@ -176,6 +190,24 @@ fn rows_of(stdout: &str) -> Result<Vec<Map<String, Value>>, Error> {
                 .ok_or_else(|| Error::Permanent(format!("a rows element is not an object: {r}")))
         })
         .collect()
+}
+
+fn changes_of(stdout: &str) -> Result<Vec<Value>, Error> {
+    let v: Value = serde_json::from_str(stdout)
+        .map_err(|e| Error::Permanent(format!("cannot read the omnigraph output: {e}: {}", truncate(stdout))))?;
+    let changes = v
+        .get("changes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::Permanent(format!("the omnigraph output has no changes: {}", truncate(stdout))))?;
+    Ok(changes.clone())
+}
+
+fn is_not_found(stdout: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(stdout) else {
+        return false;
+    };
+    v.get("http_status").and_then(Value::as_u64) == Some(404)
+        && v.get("code").and_then(Value::as_str) == Some("not_found")
 }
 
 fn truncate(s: &str) -> String {
@@ -302,5 +334,23 @@ mod tests {
         assert_eq!(parse_merge_conflicts(&json!({"http_status":500,"code":"conflict","merge_conflicts":[{"type_name":"Source","entity_id":"a","kind":"divergent_update"}]}).to_string()), None);
         assert_eq!(parse_merge_conflicts(&json!({"http_status":409,"code":"other","merge_conflicts":[{"type_name":"Source","entity_id":"a","kind":"divergent_update"}]}).to_string()), None);
         assert_eq!(parse_merge_conflicts(&json!({"http_status":409,"code":"conflict","merge_conflicts":[]}).to_string()), None);
+    }
+
+    #[test]
+    fn branch_diff_helpers_parse_changes_and_404_not_found() {
+        let raw = r#"{"changes":[{"kind":"edge","op":"insert"}]}"#;
+        assert_eq!(changes_of(raw).unwrap().len(), 1);
+        assert!(changes_of(r#"{"changes":[]}"#).unwrap().is_empty());
+        assert!(changes_of(r#"{"rows":[]}"#).is_err());
+
+        assert!(is_not_found(
+            r#"{"error":"branch 'review' not found","code":"not_found","http_status":404}"#
+        ));
+        assert!(!is_not_found(
+            r#"{"error":"bad","code":"other","http_status":404}"#
+        ));
+        assert!(!is_not_found(
+            r#"{"error":"down","code":"not_found","http_status":500}"#
+        ));
     }
 }
