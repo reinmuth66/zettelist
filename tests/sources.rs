@@ -479,3 +479,70 @@ fn register_does_not_hold_review_lock_during_fetch() {
     let file = std::fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
     assert!(file.try_lock().is_ok(), "review.lock should be released after register");
 }
+
+#[test]
+fn youtube_video_uses_full_channel_name_and_year() {
+    let s = TestServer::start();
+    let og = s.og();
+    let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    let id = format!("url:{url}");
+    provisional_source(&og, &id, url);
+
+    let fetch = FakeFetch::new().route(
+        "youtube.com",
+        include_str!("fixtures/biblio/page_youtube.html"),
+    );
+    let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    sources::register(&og, &fetch, None, &id, today, &s.state_dir().join("review.lock")).unwrap();
+
+    let rev = sources::read(&og, "review", &id).unwrap().unwrap();
+    assert_eq!(rev.slug, "rickastley2009");
+    assert_eq!(rev.author.as_deref(), Some("Rick Astley"));
+    assert_eq!(rev.year, Some(2009));
+    assert_eq!(rev.kind, "video");
+    assert_eq!(rev.provenance().get("slug").map(String::as_str), Some("rule"));
+}
+
+#[test]
+fn youtube_japanese_channel_leaves_slug_empty_with_mark() {
+    let s = TestServer::start();
+    let og = s.og();
+    let url = "https://www.youtube.com/watch?v=example";
+    let id = format!("url:{url}");
+    provisional_source(&og, &id, url);
+
+    let fetch = FakeFetch::new().route(
+        "youtube.com",
+        include_str!("fixtures/biblio/page_youtube_japanese.html"),
+    );
+    let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    sources::register(&og, &fetch, None, &id, today, &s.state_dir().join("review.lock")).unwrap();
+
+    let rev = sources::read(&og, "review", &id).unwrap().unwrap();
+    assert_eq!(rev.slug, "");
+    assert_eq!(rev.author.as_deref(), Some("ここなのAI大学"));
+    assert_eq!(rev.year, Some(2026));
+    assert_eq!(rev.provenance().get("slug").map(String::as_str), Some("rule*"));
+}
+
+#[test]
+fn video_without_author_or_date_uses_site_and_accessed_year() {
+    let s = TestServer::start();
+    let og = s.og();
+    let url = "https://youtube.com/watch?v=no-meta";
+    let id = format!("url:{url}");
+    provisional_source(&og, &id, url);
+
+    let fetch = FakeFetch::new().route(
+        "youtube.com",
+        include_str!("fixtures/biblio/page_og_only.html"),
+    );
+    let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    sources::register(&og, &fetch, None, &id, today, &s.state_dir().join("review.lock")).unwrap();
+
+    let rev = sources::read(&og, "review", &id).unwrap().unwrap();
+    assert_eq!(rev.slug, "youtubecom2026");
+    assert_eq!(rev.year, Some(2026));
+    assert_eq!(rev.kind, "video");
+    assert_eq!(rev.provenance().get("year").map(String::as_str), Some("accessed*"));
+}
