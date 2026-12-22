@@ -40,11 +40,24 @@ pub fn parse(body: &str, page_url: &str) -> Result<Option<Found>, Error> {
         } else if !ld_authors.is_empty() {
             ld_authors
         } else {
-            all_meta_contents(&doc, r#"meta[name="author"]"#)
+            let meta = all_meta_contents(&doc, r#"meta[name="author"]"#);
+            if !meta.is_empty() {
+                meta
+            } else {
+                all_microdata_names(&doc, r#"[itemprop="author"] [itemprop="name"]"#)
+            }
         }
     };
 
-    let surname = authors.first().and_then(|a| surname_comma_or_last(a));
+    let host = host_from_url(page_url);
+    let site = first_meta_content(&doc, r#"meta[property="og:site_name"]"#).or_else(|| host.clone());
+    let kind = host.as_deref().map(kind_for_host).unwrap_or("article");
+
+    let surname = if kind == "video" {
+        authors.first().cloned()
+    } else {
+        authors.first().and_then(|a| surname_comma_or_last(a))
+    };
 
     let year = first_meta_content(&doc, r#"meta[name="citation_date"]"#)
         .and_then(|s| extract_year(&s))
@@ -57,11 +70,15 @@ pub fn parse(body: &str, page_url: &str) -> Result<Option<Found>, Error> {
             first_meta_content(&doc, r#"meta[property="article:published_time"]"#)
                 .and_then(|s| extract_year(&s))
         })
-        .or_else(|| first_time_datetime(&doc).and_then(|s| extract_year(&s)));
-
-    let host = host_from_url(page_url);
-    let site = first_meta_content(&doc, r#"meta[property="og:site_name"]"#).or_else(|| host.clone());
-    let kind = host.as_deref().map(kind_for_host).unwrap_or("article");
+        .or_else(|| first_time_datetime(&doc).and_then(|s| extract_year(&s)))
+        .or_else(|| {
+            first_meta_content(&doc, r#"meta[itemprop="datePublished"]"#)
+                .and_then(|s| extract_year(&s))
+        })
+        .or_else(|| {
+            first_meta_content(&doc, r#"meta[itemprop="uploadDate"]"#)
+                .and_then(|s| extract_year(&s))
+        });
 
     Ok(Some(Found {
         from: "page",
@@ -91,6 +108,21 @@ fn all_meta_contents(doc: &Html, selector: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .collect()
+}
+
+fn all_microdata_names(doc: &Html, selector: &str) -> Vec<String> {
+    let sel = Selector::parse(selector).unwrap();
+    doc.select(&sel)
+        .filter_map(|el| {
+            let tag = el.value().name();
+            if tag == "link" || tag == "meta" {
+                el.value().attr("content").map(str::trim).map(str::to_string)
+            } else {
+                Some(collapse_whitespace(&el.text().collect::<String>()))
+            }
+        })
+        .filter(|s| !s.is_empty())
         .collect()
 }
 
@@ -304,5 +336,34 @@ mod tests {
         assert_eq!(f.author.as_deref(), Some("Alice Smith; Bob Jones"));
         assert_eq!(f.surname.as_deref(), Some("Smith"));
         assert_eq!(f.year, Some(2024));
+    }
+
+    #[test]
+    fn page_reads_youtube_microdata_and_keeps_full_channel_name() {
+        let f = parse(
+            include_str!("../../tests/fixtures/biblio/page_youtube.html"),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(f.author.as_deref(), Some("Rick Astley"));
+        assert_eq!(f.surname.as_deref(), Some("Rick Astley"));
+        assert_eq!(f.year, Some(2009));
+        assert_eq!(f.kind, "video");
+        assert_eq!(f.site.as_deref(), Some("YouTube"));
+    }
+
+    #[test]
+    fn page_reads_youtube_japanese_microdata() {
+        let f = parse(
+            include_str!("../../tests/fixtures/biblio/page_youtube_japanese.html"),
+            "https://www.youtube.com/watch?v=example",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(f.author.as_deref(), Some("ここなのAI大学"));
+        assert_eq!(f.year, Some(2026));
+        assert_eq!(f.kind, "video");
+        assert_eq!(f.site.as_deref(), Some("YouTube"));
     }
 }

@@ -5,15 +5,22 @@ use wana_kana::ConvertJapanese;
 
 /// 姓の文字列を ASCII 小文字英数字に正規化する。
 /// カナ (ひらがな・カタカナ) はローマ字に変換し、Unicode NFD 正規化で結合文字を除いた後、
-/// 小文字の ASCII 英数字だけを残す。結果が空なら `None`。
+/// ASCII でない文字 (漢字など) が 1 つでも残れば `None` を返す。
+/// 空白や ASCII 記号は除き、小文字の ASCII 英数字だけを残す。結果が空なら `None`。
 pub fn surname_ascii(raw: &str) -> Option<String> {
     let romanized = raw.to_romaji();
-    let out: String = romanized
-        .nfd()
-        .filter(|c| !is_combining_mark(*c))
-        .map(|c| c.to_ascii_lowercase())
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
+    let mut out = String::new();
+    for c in romanized.nfd() {
+        if is_combining_mark(c) {
+            continue;
+        }
+        if !c.is_ascii() {
+            return None;
+        }
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
     if out.is_empty() { None } else { Some(out) }
 }
 
@@ -81,9 +88,15 @@ mod tests {
     #[test]
     fn kanji_or_empty_surname_gives_no_slug() {
         assert_eq!(surname_ascii("山本"), None);
+        assert_eq!(surname_ascii("ここなのAI大学"), None);
         assert_eq!(surname_ascii(""), None);
         assert_eq!(surname_ascii("---"), None);
         assert_eq!(base_slug("山本", Some(2010)), None);
+    }
+
+    #[test]
+    fn spaces_in_channel_name_are_dropped() {
+        assert_eq!(surname_ascii("Rick Astley").as_deref(), Some("rickastley"));
     }
 
     #[test]

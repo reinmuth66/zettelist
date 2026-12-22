@@ -158,7 +158,7 @@ pub fn register(
             prov.insert("year".to_string(), found.from.to_string());
             (Some(y), false)
         }
-        None if is_url && found.kind == "article" => {
+        None if is_url => {
             prov.insert("year".to_string(), "accessed*".to_string());
             (Some(today.year()), true)
         }
@@ -191,7 +191,7 @@ pub fn register(
 
     let slug_word = if let Some(s) = found.surname.as_deref() {
         Some(s)
-    } else if found.author.is_none() && found.kind == "article" {
+    } else if found.author.is_none() && is_url {
         found.site.as_deref()
     } else {
         None
