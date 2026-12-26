@@ -266,6 +266,8 @@ pub enum Field {
     Author,
     Year,
     Slug,
+    /// 元の値。ID が変わるので `edit` ではなく `ops::change_source_input` で直す
+    Input,
 }
 
 /// review の Source の 1 項目を直し、取得元を user にする。review.lock を自分で取る。
@@ -312,6 +314,7 @@ pub fn edit(og: &Omnigraph, lock_path: &Path, id: &str, field: Field, value: &st
             row.slug = value.to_string();
             "slug"
         }
+        Field::Input => return Err(Error::Invalid("changing the input moves the notes to another source".to_string())),
     };
 
     let mut prov = row.provenance();

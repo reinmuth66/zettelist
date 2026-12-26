@@ -5,7 +5,10 @@ use serde_json::{json, Map, Value};
 use zettelist::error::Error;
 use zettelist::notes::{get_embedding, NoteKind};
 use zettelist::omnigraph::Omnigraph;
+use zettelist::ops;
+use zettelist::paths::Paths;
 use zettelist::propose::ensure_review;
+use zettelist::queue::{Job, Queue};
 use zettelist::relink::{relink, Relinked};
 use zettelist::review::{decide, list_proposals, Decision, Proposal, ReviewState};
 use zettelist::sources::{self, Field};
@@ -164,4 +167,35 @@ fn relink_replaces_a_leftover_branch() {
     og.statement("branch create relink from main").unwrap();
     assert_eq!(run(&s, &og, "978-4-7741-4204-3").unwrap().notes, 2);
     assert!(!og.branches().unwrap().iter().any(|b| b == "relink"));
+}
+
+#[test]
+fn change_source_input_queues_registration_and_discards_old_failure() {
+    std::env::set_var("ZETTELIST_NO_SPAWN", "1");
+    let s = TestServer::start();
+    let ctx = zettelist::Ctx {
+        config: s.config(),
+        paths: Paths { config: s.state_dir().join("config.toml"), state: s.state_dir().to_path_buf() },
+        og: s.og(),
+        embedder: Box::new(common::FixedEmbedder(Default::default())),
+        queue: Queue::open(s.state_dir()).unwrap(),
+        fetch: Box::new(zettelist::http::HttpFetch::new()),
+    };
+    seed(&ctx.og);
+    ctx.og.load("main", &[source("isbn:9784000000002", "suzuki2019")]).unwrap();
+    ctx.queue.push(Job::RegisterSource { id: OLD.to_string() }).unwrap();
+    let entry = ctx.queue.pending().unwrap().remove(0);
+    ctx.queue.fail(entry, "no bibliographic record").unwrap();
+
+    let done = ops::change_source_input(&ctx, OLD, "978-4-7741-4204-3").unwrap();
+    assert_eq!(done.value.id, NEW);
+    assert!(done.queue_warning.is_none());
+    assert!(ctx.queue.failed().unwrap().is_empty());
+    let jobs: Vec<Job> = ctx.queue.pending().unwrap().into_iter().map(|e| e.job).collect();
+    assert_eq!(jobs, vec![Job::RegisterSource { id: NEW.to_string() }]);
+
+    // 登録済みの出典へ直したときは、取り直しを積まない
+    let done = ops::change_source_input(&ctx, NEW, "suzuki2019").unwrap();
+    assert!(!done.value.created);
+    assert_eq!(ctx.queue.pending().unwrap().len(), 1);
 }

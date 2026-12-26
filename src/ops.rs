@@ -5,6 +5,7 @@ use crate::notes::{get_embedding, inbox, nearest, show_note, write_note, Near, N
 use crate::omnigraph::Omnigraph;
 use crate::paths::Paths;
 use crate::queue::{Job, Queue};
+use crate::relink::{relink, Relinked};
 use crate::review::{apply, Summary};
 use crate::worker::spawn_worker;
 use crate::Ctx;
@@ -147,6 +148,35 @@ pub fn register_sources(ctx: &Ctx) -> Result<Done<usize>, Error> {
     }
     let worker_warning = if queued > 0 { start_worker(ctx) } else { None };
     Ok(Done { value: queued, queue_warning: None, worker_warning })
+}
+
+/// 出典の元の値を直す。引用しているメモを `input` の出典へ移し、新しい出典なら書誌の取得を積む。
+pub fn change_source_input(ctx: &Ctx, id: &str, input: &str) -> Result<Done<Relinked>, Error> {
+    // relink が review.lock と write.lock を自分で取る。ここでは持たない
+    let value = relink(&ctx.og, &ctx.paths.review_json(), &ctx.paths.review_lock(), id, input)?;
+    // 付け替えは済んでいるので、後処理の失敗では失敗にしない
+    let mut warnings = Vec::new();
+    if let Err(e) = discard_failed_registration(&ctx.queue, id) {
+        warnings.push(format!("failed to discard the old failed job: {e}"));
+    }
+    if value.created {
+        if let Err(e) = ctx.queue.push(Job::RegisterSource { id: value.id.clone() }) {
+            warnings.push(format!("failed to queue source registration: {e}"));
+        }
+    }
+    let queue_warning = if warnings.is_empty() { None } else { Some(warnings.join("; ")) };
+    let worker_warning = if value.created { start_worker(ctx) } else { None };
+    Ok(Done { value, queue_warning, worker_warning })
+}
+
+/// 消えた出典の、失敗した取得のジョブを捨てる。待ち行列にあるものは、実行しても何もせず終わる。
+fn discard_failed_registration(queue: &Queue, id: &str) -> Result<(), Error> {
+    for entry in queue.failed()? {
+        if matches!(&entry.job, Job::RegisterSource { id: failed } if failed == id) {
+            queue.discard_failed(&entry.id)?;
+        }
+    }
+    Ok(())
 }
 
 /// inbox に出す近いノートの上限

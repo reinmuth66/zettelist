@@ -505,6 +505,7 @@ fn source_field_name(field: Field) -> &'static str {
         Field::Author => "author",
         Field::Year => "year",
         Field::Slug => "slug",
+        Field::Input => "input",
     }
 }
 
