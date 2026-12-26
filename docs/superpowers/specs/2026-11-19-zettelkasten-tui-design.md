@@ -27,7 +27,7 @@ Zettelkasten on Omnigraph で使う機能 (書き込み、一覧、昇格、レ�
 | 即時の書き込み | 端末から 1 行で Fleeting を追加。出典 (`-s <URL / DOI / ISBN / arXiv ID / slug>`) と位置 (`-p <locator>`) を付けると Literature |
 | 出典の自動登録 | 運用文書の「自動登録の分担」のとおり。未登録の出典は review ブランチに入れる |
 | inbox | 未処理の Fleeting / Literature を古い順に一覧。30 日以上たったものを出し、選んで削除 |
-| 昇格 | inbox から複数を選び、本文を下書きとして `$EDITOR` で開く。保存すると Permanent を作り、`DerivedFrom` / `DerivedFromLit` を張る。埋め込みを作り、リンク判定を裏で始める |
+| 昇格 | inbox から複数を選び、空のファイルを `$EDITOR` で開く。保存すると Permanent を作り、`DerivedFrom` / `DerivedFromLit` を張る。埋め込みを作り、リンク判定を裏で始める |
 | リンク判定 | ベクトル検索で上位 5 件 → Haiku が判定 → review ブランチに入れる。書き込みと切り離して裏で実行し、利用者を待たせない |
 | レビュー | review ブランチの提案 (Links、Hub への追加、Source) を 1 件ずつ採用、修正 (種類と理由)、却下し、main にマージする |
 | 出典の確認 | レビュー時に Source の元の値 (`input`) と項目ごとの取得元を表示する。LLM が補った項目に印を付ける。キー 1 つで元のページをブラウザで開く (DOI は `https://doi.org/<DOI>`、arXiv ID は `https://arxiv.org/abs/<ID>`、ISBN は書誌検索のページ) |

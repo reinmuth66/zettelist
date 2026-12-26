@@ -26,7 +26,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let has_source_edit = app.source_edit().is_some();
     let has_confirm_merge = app.confirm_merge_counts().is_some();
     let has_confirm_discard = app.confirm_discard();
-    let has_msg = app.message().is_some() || app.is_saving();
+    let has_msg = app.message().is_some() || app.is_saving() || app.is_promoting();
     let mut constraints = vec![
         Constraint::Length(1),
         Constraint::Length(1),
@@ -109,11 +109,25 @@ pub fn draw(frame: &mut Frame, app: &App) {
         frame.render_widget(p, chunks[idx]);
         idx += 1;
     }
-    if app.is_saving() {
+    if app.is_saving() || app.is_promoting() {
         let theme = &app.settings().theme;
-        let mut text = String::from("Saving...");
+        let mut status = Vec::new();
+        if app.is_saving() {
+            status.push("Saving...");
+        }
+        if app.is_promoting() {
+            status.push("Promoting...");
+        }
+        let mut text = status.join(" | ");
         if app.is_quit_pending() {
-            text.push_str(" (quitting after the save)");
+            let suffix = if app.is_saving() && !app.is_promoting() {
+                " (quitting after the save)"
+            } else if app.is_promoting() && !app.is_saving() {
+                " (quitting after the promotion)"
+            } else {
+                " (quitting when done)"
+            };
+            text.push_str(suffix);
         }
         let mut spans = vec![Span::styled(text, Style::default().fg(theme.dim))];
         if let Some(msg) = app.message() {

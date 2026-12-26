@@ -84,14 +84,25 @@ pub fn promote(
     title: &str,
     body: &str,
 ) -> Result<Done<String>, Error> {
-    let slug = crate::notes::promote(&ctx.og, from, title, body, Local::now())?;
+    promote_with(&ctx.og, &ctx.queue, &ctx.paths, from, title, body)
+}
+
+/// `promote` と同じ。`Ctx` を持たない TUI の裏のスレッドから呼ぶ。
+pub fn promote_with(
+    og: &Omnigraph,
+    queue: &Queue,
+    paths: &Paths,
+    from: &[(NoteKind, String)],
+    title: &str,
+    body: &str,
+) -> Result<Done<String>, Error> {
+    let slug = crate::notes::promote(og, from, title, body, Local::now())?;
     // 昇格は済んでいるので、後処理の失敗では失敗にしない
-    let queue_warning = ctx
-        .queue
+    let queue_warning = queue
         .push(Job::Promote { slug: slug.clone() })
         .err()
         .map(|e| format!("promoted, but could not queue link proposals: {e}"));
-    let worker_warning = start_worker(ctx);
+    let worker_warning = start_worker_at(paths);
     Ok(Done { value: slug, queue_warning, worker_warning })
 }
 

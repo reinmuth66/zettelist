@@ -55,6 +55,13 @@ pub enum BgResult {
         note: NewNote,
         result: Result<Done<WriteOutcome>, Error>,
     },
+    /// 昇格の結果。失敗したときに本文を残すため、元の情報も返す。
+    Promote {
+        from: Vec<(NoteKind, String)>,
+        title: String,
+        body: String,
+        result: Result<Done<String>, Error>,
+    },
 }
 
 /// TUI と裏のデータ (Omnigraph、waiting queue、review.json) の境界。
@@ -75,7 +82,8 @@ pub trait Store {
     fn sources(&mut self) -> Result<Vec<SourceSummary>, Error>;
     /// メモの書き込みを裏で行う。結果は `poll_background` の `BgResult::Write` で返る。
     fn request_write(&mut self, note: NewNote);
-    fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error>;
+    /// 昇格の書き込みを裏で行う。結果は `poll_background` の `BgResult::Promote` で返る。
+    fn request_promote(&mut self, from: Vec<(NoteKind, String)>, title: String, body: String);
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error>;
     fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error>;
     /// レビュー画面の提案一覧・判断・Hub・書誌取得状態を裏で読み直す。結果は `poll_background` の `BgResult::ReviewReload` で返る。
@@ -115,6 +123,20 @@ enum BgRequest {
         slug: String,
     },
     Write(NewNote),
+    Promote {
+        from: Vec<(NoteKind, String)>,
+        title: String,
+        body: String,
+    },
+}
+
+enum WriteOp {
+    Write(NewNote),
+    Promote {
+        from: Vec<(NoteKind, String)>,
+        title: String,
+        body: String,
+    },
 }
 
 impl BgRequest {
@@ -148,6 +170,12 @@ impl BgRequest {
                 note,
                 result: Err(err()),
             },
+            BgRequest::Promote { from, title, body } => BgResult::Promote {
+                from,
+                title,
+                body,
+                result: Err(err()),
+            },
         }
     }
 }
@@ -155,7 +183,7 @@ impl BgRequest {
 #[derive(Default)]
 struct WorkQueue {
     in_flight: Option<BgRequest>,
-    writes: VecDeque<NewNote>,
+    writes: VecDeque<WriteOp>,
     inbox_reload: Option<u64>,
     review_reload: Option<u64>,
     urgent_similar: Option<(u64, NoteKind, String, Option<Vec<f32>>)>,
@@ -166,8 +194,11 @@ struct WorkQueue {
 
 impl WorkQueue {
     fn pop(&mut self) -> Option<BgRequest> {
-        if let Some(note) = self.writes.pop_front() {
-            return Some(BgRequest::Write(note));
+        if let Some(op) = self.writes.pop_front() {
+            return Some(match op {
+                WriteOp::Write(note) => BgRequest::Write(note),
+                WriteOp::Promote { from, title, body } => BgRequest::Promote { from, title, body },
+            });
         }
         if let Some(generation) = self.inbox_reload.take() {
             return Some(BgRequest::InboxReload { generation });
@@ -256,6 +287,16 @@ impl BgWorker {
                 let result = Queue::open(&paths.state)
                     .and_then(|queue| ops::write_with(&og, &queue, &paths, note.clone()));
                 BgResult::Write { note, result }
+            }
+            BgRequest::Promote { from, title, body } => {
+                let result = Queue::open(&paths.state)
+                    .and_then(|queue| ops::promote_with(&og, &queue, &paths, &from, &title, &body));
+                BgResult::Promote {
+                    from,
+                    title,
+                    body,
+                    result,
+                }
             }
         })
     }
@@ -368,7 +409,15 @@ impl BgWorker {
         let (lock, cvar) = &*self.queue;
         // メモを落とさないよう、ロックが毒されていても積む
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        q.writes.push_back(note);
+        q.writes.push_back(WriteOp::Write(note));
+        cvar.notify_one();
+    }
+
+    fn request_promote(&self, from: Vec<(NoteKind, String)>, title: String, body: String) {
+        let (lock, cvar) = &*self.queue;
+        // 昇格を落とさないよう、ロックが毒されていても積む
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.writes.push_back(WriteOp::Promote { from, title, body });
         cvar.notify_one();
     }
 
@@ -499,8 +548,8 @@ impl Store for CtxStore {
         self.bg.request_write(note);
     }
 
-    fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> {
-        ops::promote(&self.ctx, from, title, body)
+    fn request_promote(&mut self, from: Vec<(NoteKind, String)>, title: String, body: String) {
+        self.bg.request_promote(from, title, body);
     }
 
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error> {
@@ -718,18 +767,25 @@ impl Store for FakeStore {
         self.push_bg(BgResult::Write { note, result });
     }
 
-    fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> {
-        self.check_err("promote")?;
-        self.promoted.push(PromotedCall {
-            from: from.to_vec(),
-            title: title.to_string(),
-            body: body.to_string(),
+    fn request_promote(&mut self, from: Vec<(NoteKind, String)>, title: String, body: String) {
+        let result = self.check_err("promote").map(|()| {
+            self.promoted.push(PromotedCall {
+                from: from.clone(),
+                title: title.clone(),
+                body: body.clone(),
+            });
+            Done {
+                value: "20261125000000".to_string(),
+                queue_warning: None,
+                worker_warning: None,
+            }
         });
-        Ok(Done {
-            value: "20261125000000".to_string(),
-            queue_warning: None,
-            worker_warning: None,
-        })
+        self.push_bg(BgResult::Promote {
+            from,
+            title,
+            body,
+            result,
+        });
     }
 
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error> {
@@ -913,7 +969,9 @@ impl Store for std::rc::Rc<std::cell::RefCell<FakeStore>> {
     fn clear_pending_similar(&mut self) { self.borrow_mut().clear_pending_similar() }
     fn sources(&mut self) -> Result<Vec<SourceSummary>, Error> { self.borrow_mut().sources() }
     fn request_write(&mut self, note: NewNote) { self.borrow_mut().request_write(note) }
-    fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> { self.borrow_mut().promote(from, title, body) }
+    fn request_promote(&mut self, from: Vec<(NoteKind, String)>, title: String, body: String) {
+        self.borrow_mut().request_promote(from, title, body);
+    }
     fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error> { self.borrow_mut().delete(notes) }
     fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error> { self.borrow_mut().proposals() }
     fn request_review_reload(&mut self, generation: u64) { self.borrow_mut().request_review_reload(generation) }
@@ -998,16 +1056,21 @@ mod tests {
 
         // スレッド終了後の追加依頼もすべて Err で返る
         worker.request_write(test_note("third"));
+        worker.request_promote(vec![(NoteKind::Fleeting, "f1".into())], "t".into(), "b".into());
         worker.request_inbox_reload(1);
         worker.request_similar_permanent(2, NoteKind::Fleeting, "s1".into(), None, true);
         worker.request_review_note(3, "p1".into(), true);
         worker.request_review_reload(4);
 
         let after = worker.poll();
-        assert_eq!(after.len(), 5);
+        assert_eq!(after.len(), 6);
         assert!(after.iter().any(|r| matches!(
             r,
             BgResult::Write { note, result: Err(Error::Permanent(_)) } if note.body == "third"
+        )));
+        assert!(after.iter().any(|r| matches!(
+            r,
+            BgResult::Promote { title, body, result: Err(Error::Permanent(_)), .. } if title == "t" && body == "b"
         )));
         assert!(after.iter().any(|r| matches!(
             r,
@@ -1054,8 +1117,8 @@ mod tests {
         fn clear_pending_similar(&mut self) { self.bg.clear_pending_similar(); }
         fn sources(&mut self) -> Result<Vec<SourceSummary>, Error> { self.inner.sources() }
         fn request_write(&mut self, note: NewNote) { self.bg.request_write(note); }
-        fn promote(&mut self, from: &[(NoteKind, String)], title: &str, body: &str) -> Result<Done<String>, Error> {
-            self.inner.promote(from, title, body)
+        fn request_promote(&mut self, from: Vec<(NoteKind, String)>, title: String, body: String) {
+            self.bg.request_promote(from, title, body);
         }
         fn delete(&mut self, notes: &[(NoteKind, String)]) -> Result<(), Error> { self.inner.delete(notes) }
         fn proposals(&mut self) -> Result<(Vec<Proposal>, ReviewState), Error> { self.inner.proposals() }
