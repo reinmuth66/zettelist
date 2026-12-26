@@ -162,7 +162,8 @@ fn source_row_from_diff(side: Option<&Value>, id: &str) -> Result<SourceRow, Err
 /// 出典、リンク (近い順)、Hub の順。review ブランチがまだなくても仮の Source は返す (ブランチは作らない)。
 pub fn list_proposals(og: &Omnigraph) -> Result<Vec<Proposal>, Error> {
     let changes = og.branch_diff(REVIEW, MAIN)?.unwrap_or_default();
-    let provisional = sources::read_provisional(og)?;
+    let main_sources = sources::read_all(og, MAIN)?;
+    let main_source_ids: HashSet<&str> = main_sources.iter().map(|r| r.id.as_str()).collect();
 
     let mut source_proposals: Vec<(bool, SourceRow)> = Vec::new();
     let mut changed_source_ids: HashSet<String> = HashSet::new();
@@ -176,6 +177,10 @@ pub fn list_proposals(og: &Omnigraph) -> Result<Vec<Proposal>, Error> {
         match (kind, type_name, op) {
             (Some("node"), Some("Source"), Some("update")) => {
                 let id = c.get("id").and_then(Value::as_str).unwrap_or_default();
+                // main で消えた Source は、review に行が残っていても提案にしない
+                if !main_source_ids.contains(id) {
+                    continue;
+                }
                 let before = source_row_from_diff(c.get("before"), id)?;
                 let after = source_row_from_diff(c.get("after"), id)?;
                 if before != after {
@@ -205,8 +210,8 @@ pub fn list_proposals(og: &Omnigraph) -> Result<Vec<Proposal>, Error> {
         }
     }
 
-    for row in provisional {
-        if !changed_source_ids.contains(&row.id) {
+    for row in main_sources {
+        if row.slug.is_empty() && !changed_source_ids.contains(&row.id) {
             source_proposals.push((false, row));
         }
     }

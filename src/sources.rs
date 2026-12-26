@@ -86,13 +86,6 @@ pub fn read_all(og: &Omnigraph, branch: &str) -> Result<Vec<SourceRow>, Error> {
     rows.into_iter().map(row_from_map).collect()
 }
 
-/// main で slug が空の Source を返す。
-pub fn read_provisional(og: &Omnigraph) -> Result<Vec<SourceRow>, Error> {
-    let q = format!("query q($slug: String) {{ match {{ $s: Source {{ slug: $slug }} }} return {{ {SOURCE_RETURN} }} }}");
-    let rows = og.query(MAIN, &q, json!({ "slug": "" }))?;
-    rows.into_iter().map(row_from_map).collect()
-}
-
 /// main で slug が空の Source の ID。
 pub fn provisional_ids(og: &Omnigraph) -> Result<Vec<String>, Error> {
     let rows = og.query(
