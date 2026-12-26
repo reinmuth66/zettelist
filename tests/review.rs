@@ -865,6 +865,19 @@ fn source_deleted_on_main_drops_its_proposal_and_decision() {
 }
 
 #[test]
+fn list_proposals_hides_source_deleted_on_main() {
+    let s = TestServer::start();
+    let og = s.og();
+    let (id_a, lit_slug) = provisional_source(&og, "978-4-7741-4204-3", 0);
+    propose_source(&og, &id_a, "yamamoto2010", "Webを支える技術", Some("山本陽平"), Some(2010));
+
+    og.mutate("main", "query d($s: String) { delete Literature where slug = $s }", json!({"s": lit_slug})).unwrap();
+    og.mutate("main", "query d($s: String) { delete Source where id = $s }", json!({"s": id_a})).unwrap();
+
+    assert!(list_proposals(&og).unwrap().is_empty());
+}
+
+#[test]
 fn list_proposals_combines_sources_links_and_hubs_in_order() {
     let s = TestServer::start();
     let og = s.og();
