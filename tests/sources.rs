@@ -577,3 +577,26 @@ fn register_drops_result_when_source_was_relinked_during_fetch() {
     assert!(sources::read(&og, "main", "arxiv:1706.03762").unwrap().is_some());
     assert!(sources::read(&og, "review", "isbn:9784774142043").unwrap().is_none());
 }
+
+#[test]
+fn register_succeeds_when_lookup_fails_for_a_source_that_is_gone() {
+    struct DeletingFetch(Omnigraph);
+
+    impl Fetch for DeletingFetch {
+        fn get(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<Option<String>, Error> {
+            self.0.mutate(
+                "main",
+                "query d($id: String) { delete Source where id = $id }",
+                json!({ "id": "doi:10.1234/typo" }),
+            )?;
+            Ok(None)
+        }
+    }
+
+    let s = TestServer::start();
+    let og = s.og();
+    provisional_source(&og, "doi:10.1234/typo", "10.1234/typo");
+    let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    let lock = s.state_dir().join("review.lock");
+    sources::register(&og, &DeletingFetch(s.og()), None, "doi:10.1234/typo", today, &lock).unwrap();
+}

@@ -49,14 +49,27 @@ pub fn relink(
 
     // review で書き換えたままの Source を main で消すと、次の取り込みが衝突して通らない。先に main の値へ戻す
     ensure_review(og)?;
+    let reviewed = sources::read(og, REVIEW, id)?.unwrap_or_else(|| old.clone());
     og.load(REVIEW, &[old.line()])?;
-    forget_decision(state_path, id)?;
 
     let result = move_notes(og, id, &new_id, provisional.as_ref());
     // 残っても次の付け替えの始めに消すので、消せなくても結果は変えない
     let _ = og.statement(&format!("branch delete {RELINK}"));
-    let notes = result?;
-    Ok(Relinked { id: new_id, notes, created: provisional.is_some() })
+    match result {
+        Ok(notes) => {
+            // 付け替えは済んでいるので、失敗にしない (残っても、消えた出典の判断は次の apply が捨てる)
+            let _ = forget_decision(state_path, id);
+            Ok(Relinked { id: new_id, notes, created: provisional.is_some() })
+        }
+        Err(e) => {
+            // 付け替えなかったので、取ってきた書誌と手直しを review に戻す。
+            // 戻せなければ判断を捨てる (見ていない書誌が採用になるのを防ぐ)
+            if og.load(REVIEW, &[reviewed.line()]).is_err() {
+                forget_decision(state_path, id)?;
+            }
+            Err(e)
+        }
+    }
 }
 
 /// 古い出典への判断を捨てる。残すと、あとで元の値に戻したときに、見ていない書誌が採用になる。
@@ -70,14 +83,20 @@ fn forget_decision(state_path: &Path, id: &str) -> Result<(), Error> {
 
 fn move_notes(og: &Omnigraph, id: &str, new_id: &str, provisional: Option<&Value>) -> Result<usize, Error> {
     let mut conflicts = Vec::new();
-    // worker の埋め込みの書き込みは write.lock を取らないので、マージは衝突しうる
+    // Studio などは write.lock を取らないので、間に古い出典へのメモが増えるとマージが衝突する。
+    // worker の埋め込みの書き込みは衝突せず、マージしたあとも残る
     for _ in 0..ATTEMPTS {
         if og.branches()?.iter().any(|b| b == RELINK) {
             og.statement(&format!("branch delete {RELINK}"))?;
         }
         og.statement(&format!("branch create {RELINK} from {MAIN}"))?;
         let notes = rebuild(og, id, new_id, provisional)?;
-        conflicts = og.merge(RELINK, MAIN)?;
+        conflicts = match og.merge(RELINK, MAIN) {
+            Ok(conflicts) => conflicts,
+            // マージは済んだのに応答だけ届かなかったときは、成功として続ける
+            Err(_) if matches!(sources::read(og, MAIN, id), Ok(None)) => Vec::new(),
+            Err(e) => return Err(e),
+        };
         if conflicts.is_empty() {
             return Ok(notes);
         }

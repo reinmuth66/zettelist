@@ -158,15 +158,16 @@ pub fn write_note(og: &Omnigraph, note: &NewNote) -> Result<Written, Error> {
     if note.body.trim().is_empty() {
         return Err(Error::Invalid("the body is empty".to_string()));
     }
+    let created = note.created.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    // load は merge (同じ slug なら上書き) なので、空き slug の探索から load まで排他にする。
+    // 同じ秒に書く別の zl や worker の再実行が、同じ slug を選んで先のノートを消さないため。
+    // 出典の確認もロックの中で行う。`relink` が確認のあとに出典を消すと、load が通らないため。
+    let _lock = lock_file(&og.write_lock())?;
     // 出典の確認を先にして、登録されていない出典なら何も書かない
     let source = match &note.source {
         Some(raw) => Some(resolve_source(og, raw)?),
         None => None,
     };
-    let created = note.created.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    // load は merge (同じ slug なら上書き) なので、空き slug の探索から load まで排他にする。
-    // 同じ秒に書く別の zl や worker の再実行が、同じ slug を選んで先のノートを消さないため。
-    let _lock = lock_file(&og.write_lock())?;
     let slug = match find_slot(og, note, &created)? {
         Slot::Free(slug) => slug,
         Slot::Done(written) => return Ok(written),

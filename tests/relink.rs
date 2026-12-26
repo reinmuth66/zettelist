@@ -199,3 +199,80 @@ fn change_source_input_queues_registration_and_discards_old_failure() {
     assert!(!done.value.created);
     assert_eq!(ctx.queue.pending().unwrap().len(), 1);
 }
+
+/// 付け替えの間、Studio のように write.lock を取らずに古い出典へのメモを足し続けて、マージを毎回衝突させる。
+#[test]
+fn failed_relink_keeps_review_work() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let s = TestServer::start();
+    let og = s.og();
+    seed(&og);
+    let (state, lock) = (s.state_dir().join("review.json"), s.state_dir().join("review.lock"));
+    sources::edit(&og, &lock, OLD, Field::Slug, "mine2020").unwrap();
+    let key = format!("source:{OLD}");
+    decide(&og, &state, &lock, &key, Some(Decision::Adopt { reason: None })).unwrap();
+    let before = sources::read(&og, "review", OLD).unwrap();
+    let main_before = literature(&og);
+
+    let (writer, stop) = (s.og(), AtomicBool::new(false));
+    let result = std::thread::scope(|t| {
+        t.spawn(|| {
+            let mut i = 0;
+            while !stop.load(Ordering::SeqCst) {
+                i += 1;
+                // 書き込みどうしの競合で失敗してもよい
+                let slug = format!("x{i}");
+                let _ = writer.load(
+                    "main",
+                    &[
+                        json!({"type":"Literature","data":{"slug":slug,"body":"b","created":"2026-12-13T13:00:00.000Z"}}),
+                        json!({"edge":"Cites","from":slug,"to":OLD,"data":{}}),
+                    ],
+                );
+                // 増えたメモも毎回作り直すので、足しすぎるとテストが遅くなる
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+        let r = run(&s, &og, "978-4-7741-4204-3");
+        stop.store(true, Ordering::SeqCst);
+        r
+    });
+
+    assert!(matches!(result, Err(Error::Transient(_))), "{result:?}");
+    let mut main_after = literature(&og);
+    main_after.retain(|r| !r.0.starts_with('x'));
+    assert_eq!(main_after, main_before);
+    assert_eq!(sources::read(&og, "review", OLD).unwrap(), before);
+    assert!(ReviewState::load(&state).unwrap().decisions.contains_key(&key));
+    assert!(!og.branches().unwrap().iter().any(|b| b == "relink"));
+}
+
+#[test]
+fn write_note_waiting_for_the_lock_sees_the_source_removed() {
+    let s = TestServer::start();
+    let og = s.og();
+    seed(&og);
+    let lock = zettelist::paths::lock_file(&og.write_lock()).unwrap();
+    let other = s.og();
+    let written = std::thread::scope(|t| {
+        let h = t.spawn(|| {
+            let note = zettelist::notes::NewNote {
+                body: "待っていたメモ".to_string(),
+                source: Some("978-4-00-000000-1".to_string()),
+                locator: None,
+                created: chrono::Local::now(),
+            };
+            zettelist::notes::write_note(&other, &note)
+        });
+        // 書き込みがロックを待つまで置いてから、付け替えと同じく出典を消す
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        for slug in ["l1", "l2"] {
+            og.mutate("main", "query d($s: String) { delete Literature where slug = $s }", json!({ "s": slug })).unwrap();
+        }
+        og.mutate("main", "query d($id: String) { delete Source where id = $id }", json!({ "id": OLD })).unwrap();
+        drop(lock);
+        h.join().unwrap()
+    })
+    .unwrap();
+    assert_eq!(written.new_source.as_deref(), Some(OLD));
+}

@@ -142,7 +142,12 @@ pub fn register(
     }
 
     // 2. 書誌を取得する。
-    let found = biblio::lookup(fetch, id, google_key)?;
+    let found = match biblio::lookup(fetch, id, google_key) {
+        Ok(found) => found,
+        // 取得の間に別の出典へ直されて消えていたら、失敗の一覧に残さない
+        Err(_) if matches!(read(og, MAIN, id), Ok(None)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
 
     // 3. 各項目と provenance を決める。
     let mut prov = Provenance::new();
