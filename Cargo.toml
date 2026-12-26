@@ -1,6 +1,6 @@
 [package]
 name = "zettelist"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Zettelkasten on Omnigraph の書き込みと整理の道具"
 
