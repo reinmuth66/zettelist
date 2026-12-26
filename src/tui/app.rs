@@ -180,6 +180,8 @@ pub struct App {
     review_reload_pending: bool,
     review_focus_key: Option<String>,
     saving: usize,
+    promoting: usize,
+    promoting_notes: HashSet<(NoteKind, String)>,
     /// 保存に失敗して、まだ欄に戻せていないメモと、そのエラー
     failed_writes: VecDeque<(NewNote, String)>,
     /// 保存が終わったら終える
@@ -234,6 +236,8 @@ impl App {
             review_reload_pending: false,
             review_focus_key: None,
             saving: 0,
+            promoting: 0,
+            promoting_notes: HashSet::new(),
             failed_writes: VecDeque::new(),
             quit_pending: false,
             hubs: Vec::new(),
@@ -373,12 +377,16 @@ impl App {
         }
     }
 
-    fn return_to_inbox(&mut self) {
-        self.screen = Screen::Inbox;
-        self.show_help = false;
+    fn request_inbox_reload(&mut self) {
         self.inbox_reload_generation = self.inbox_reload_generation.wrapping_add(1);
         self.inbox_reload_pending = true;
         self.store.request_inbox_reload(self.inbox_reload_generation);
+    }
+
+    fn return_to_inbox(&mut self) {
+        self.screen = Screen::Inbox;
+        self.show_help = false;
+        self.request_inbox_reload();
         self.poll_background();
     }
 
@@ -428,6 +436,7 @@ impl App {
             || self.inbox_reload_pending
             || self.review_reload_pending
             || self.saving > 0
+            || self.promoting > 0
     }
 
     /// 初めてレビュー画面を開いて一覧の読み込みを待っている間 true。
@@ -440,14 +449,19 @@ impl App {
         self.saving > 0
     }
 
+    /// 裏で昇格中のノートがあるか。
+    pub fn is_promoting(&self) -> bool {
+        self.promoting > 0
+    }
+
     /// 保存が終わったら終える予約が入っているか。
     pub fn is_quit_pending(&self) -> bool {
         self.quit_pending
     }
 
-    /// 終える予約があり、保存が全部終わって、戻すメモも無いとき true。
+    /// 終える予約があり、保存と昇格が全部終わって、戻すメモも無いとき true。
     pub fn should_quit(&self) -> bool {
-        self.quit_pending && self.saving == 0 && self.failed_writes.is_empty()
+        self.quit_pending && self.saving == 0 && self.promoting == 0 && self.failed_writes.is_empty()
     }
 
     /// inbox から開く欄や確認が、どれも開いていないか。
@@ -540,6 +554,15 @@ impl App {
                     }
                     BgResult::Write { note, result } => {
                         self.finish_write(note, result);
+                        changed = true;
+                    }
+                    BgResult::Promote {
+                        from,
+                        body,
+                        result,
+                        ..
+                    } => {
+                        self.finish_promote_result(from, body, result);
                         changed = true;
                     }
                     BgResult::ReviewNote {
@@ -718,7 +741,7 @@ impl App {
                 self.show_help = !self.show_help;
             }
             Action::Quit => {
-                if self.saving > 0 {
+                if self.saving > 0 || self.promoting > 0 {
                     self.quit_pending = true;
                 } else {
                     return Some(Effect::Quit);
@@ -1486,7 +1509,9 @@ impl App {
         let from: Vec<(NoteKind, String)> = self
             .inbox
             .iter()
-            .filter(|i| self.is_selected(i))
+            .filter(|i| {
+                self.is_selected(i) && !self.promoting_notes.contains(&(i.kind, i.slug.clone()))
+            })
             .map(|i| (i.kind, i.slug.clone()))
             .collect();
         if from.is_empty() {
@@ -1526,7 +1551,7 @@ impl App {
         }
     }
 
-    /// `$EDITOR` 終了後の結果を受け取って昇格を完了または取り消す。
+    /// `$EDITOR` 終了後の結果を受け取って昇格を裏で開始、または取り消す。
     pub fn finish_promote(&mut self, body: Result<String, String>) {
         let Some(PromoteState::Editing { from, title }) = self.promote.take() else {
             return;
@@ -1546,7 +1571,24 @@ impl App {
             self.set_info("Promotion cancelled");
             return;
         };
-        match self.store.promote(&from, &title, &parsed) {
+        self.selected.clear();
+        self.promoting += 1;
+        self.promoting_notes.extend(from.iter().cloned());
+        self.store.request_promote(from, title, parsed);
+        self.poll_background();
+    }
+
+    fn finish_promote_result(
+        &mut self,
+        from: Vec<(NoteKind, String)>,
+        body: String,
+        result: Result<Done<String>, Error>,
+    ) {
+        self.promoting = self.promoting.saturating_sub(1);
+        for key in &from {
+            self.promoting_notes.remove(key);
+        }
+        match result {
             Ok(done) => {
                 self.saved_promote_body = None;
                 let mut msg = format!("Promoted {}", done.value);
@@ -1560,11 +1602,11 @@ impl App {
                 } else {
                     self.set_info(msg);
                 }
-                self.selected.clear();
-                self.reload_inbox();
+                self.request_inbox_reload();
             }
             Err(e) => {
-                self.saved_promote_body = Some(parsed);
+                self.quit_pending = false;
+                self.saved_promote_body = Some(body);
                 self.set_error(format!("{e} (your text is kept for the next promotion draft)"));
             }
         }
@@ -2471,12 +2513,18 @@ mod tests {
     }
 
     #[test]
-    fn promote_flow_calls_store() {
+    fn promote_runs_in_background_and_reloads_inbox_asynchronously() {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        let store = Rc::new(RefCell::new(three_store()));
+        let mut raw = three_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
         let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        store.borrow_mut().flush_background();
+        app.poll_background();
+        store.borrow_mut().calls.clear();
+
         app.on_key(key(' '));
         app.on_key(key('j'));
         app.on_key(key(' '));
@@ -2489,20 +2537,100 @@ mod tests {
         assert_eq!(draft, "");
 
         app.finish_promote(Ok("# 見出し\n本文".to_string()));
-        let st = store.borrow();
-        assert!(st.calls.iter().any(|c| c == "promote"));
-        assert_eq!(st.promoted.len(), 1);
-        assert_eq!(
-            st.promoted[0].from,
-            vec![
-                (NoteKind::Fleeting, "20261117000001".to_string()),
-                (NoteKind::Fleeting, "20261118000001".to_string()),
-            ]
-        );
-        assert_eq!(st.promoted[0].title, "小さいノート");
-        assert_eq!(st.promoted[0].body, "# 見出し\n本文");
+
+        // 裏で昇格が出て、選択はすぐ外れ、画面下に Promoting... が描かれる
         assert!(!app.is_selected(&app.inbox()[0]));
-        assert!(app.message().is_some_and(|m| m.contains("Promoted")));
+        assert!(!app.is_selected(&app.inbox()[1]));
+        assert!(app.has_pending_loads());
+        assert!(app.message().is_none());
+        let screen = render_screen(&app, 100, 20);
+        assert!(screen.contains("Promoting..."), "{screen}");
+        {
+            let st = store.borrow();
+            assert!(st.calls.iter().any(|c| c == "promote"));
+            assert!(!st.calls.iter().any(|c| c == "inbox"));
+            assert_eq!(st.promoted.len(), 1);
+            assert_eq!(
+                st.promoted[0].from,
+                vec![
+                    (NoteKind::Fleeting, "20261117000001".to_string()),
+                    (NoteKind::Fleeting, "20261118000001".to_string()),
+                ]
+            );
+            assert_eq!(st.promoted[0].title, "小さいノート");
+            assert_eq!(st.promoted[0].body, "# 見出し\n本文");
+        }
+
+        // 結果が届くと Promoted が出て、inbox の読み直しが裏で出る
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+        assert_eq!(app.message_kind(), Some(MessageKind::Info));
+        assert!(app.message().is_some_and(|m| m.contains("Promoted 20261125000000")));
+        let after = render_screen(&app, 100, 20);
+        assert!(!after.contains("Promoting..."), "{after}");
+        assert!(store.borrow().calls.iter().any(|c| c == "inbox_reload"));
+        assert!(!store.borrow().calls.iter().any(|c| c == "inbox"));
+    }
+
+    #[test]
+    fn cannot_promote_same_note_again_while_promoting() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = three_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        store.borrow_mut().flush_background();
+        app.poll_background();
+
+        app.on_key(key(' '));
+        app.on_key(key('i'));
+        type_text(&mut app, "最初の昇格");
+        let eff = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(eff, Some(Effect::Edit { .. })));
+        app.finish_promote(Ok("本文".to_string()));
+        assert_eq!(store.borrow().promoted.len(), 1);
+
+        // 昇格中のノートをもう一度選んで i を押しても、題の入力欄は開かず 2 回目は出ない
+        app.on_key(key(' '));
+        app.on_key(key('i'));
+        assert!(app.promote_title().is_none());
+        assert_eq!(store.borrow().promoted.len(), 1);
+
+        // 別のノートを選べば昇格できる
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.on_key(key('j'));
+        app.on_key(key(' '));
+        app.on_key(key('i'));
+        assert!(app.promote_title().is_some());
+    }
+
+    #[test]
+    fn quit_while_promoting_waits_for_the_promotion() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut raw = three_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        store.borrow_mut().flush_background();
+        app.poll_background();
+
+        app.on_key(key(' '));
+        app.on_key(key('i'));
+        type_text(&mut app, "題");
+        let _ = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.finish_promote(Ok("本文".to_string()));
+
+        assert_eq!(app.on_key(key('q')), None);
+        assert!(app.is_quit_pending());
+        assert!(!app.should_quit());
+
+        store.borrow_mut().flush_background();
+        app.poll_background();
+        assert!(app.should_quit());
     }
 
     #[test]
@@ -3012,8 +3140,13 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        let store = Rc::new(RefCell::new(three_store()));
+        let mut raw = three_store();
+        raw.defer_background = true;
+        let store = Rc::new(RefCell::new(raw));
         let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        store.borrow_mut().flush_background();
+        app.poll_background();
+
         app.on_key(key(' '));
         app.on_key(key('i'));
         app.on_key(key('題'));
@@ -3021,6 +3154,11 @@ mod tests {
 
         store.borrow_mut().fail_with = Some(Error::Transient("一時失敗".into()));
         app.finish_promote(Ok("残すべき本文".into()));
+        // 昇格が裏で失敗して返るまでは結果が出ていない
+        assert!(app.message().is_none());
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
+
         assert_eq!(app.message_kind(), Some(MessageKind::Error));
         assert!(
             app.message()
@@ -3029,7 +3167,8 @@ mod tests {
             app.message()
         );
 
-        // 同じ昇格をやり直すと、残した本文だけが入る
+        // 失敗したので同じノートを再び選んで昇格をやり直せる。残した本文だけが入る
+        app.on_key(key(' '));
         app.on_key(key('i'));
         app.on_key(key('題'));
         let eff = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -3041,6 +3180,8 @@ mod tests {
         // 成功したら捨てられる
         store.borrow_mut().fail_with = None;
         app.finish_promote(Ok(draft));
+        store.borrow_mut().flush_background();
+        assert!(app.poll_background());
         assert_eq!(app.message_kind(), Some(MessageKind::Info));
 
         app.on_key(key(' '));
