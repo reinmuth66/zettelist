@@ -142,7 +142,12 @@ pub fn register(
     }
 
     // 2. 書誌を取得する。
-    let found = biblio::lookup(fetch, id, google_key)?;
+    let found = match biblio::lookup(fetch, id, google_key) {
+        Ok(found) => found,
+        // 取得の間に別の出典へ直されて消えていたら、失敗の一覧に残さない
+        Err(_) if matches!(read(og, MAIN, id), Ok(None)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
 
     // 3. 各項目と provenance を決める。
     let mut prov = Provenance::new();
@@ -187,6 +192,11 @@ pub fn register(
     // review 側で利用者が手直しした項目 (`user`) を残して書く。
     let _lock = crate::review::lock_review(review_lock)?;
     ensure_review(og)?;
+    // 取得の間に、別の出典へ直されて消えたか、登録が済んでいたら書かない。
+    // 消えた Source を review に書くと、次の apply で main に戻ってしまう
+    if read(og, MAIN, id)?.is_none_or(|r| !r.slug.is_empty()) {
+        return Ok(());
+    }
     let taken = used_slugs(og, id)?;
 
     let slug_word = if let Some(s) = found.surname.as_deref() {
@@ -261,6 +271,8 @@ pub enum Field {
     Author,
     Year,
     Slug,
+    /// 元の値。ID が変わるので `edit` ではなく `ops::change_source_input` で直す
+    Input,
 }
 
 /// review の Source の 1 項目を直し、取得元を user にする。review.lock を自分で取る。
@@ -307,6 +319,7 @@ pub fn edit(og: &Omnigraph, lock_path: &Path, id: &str, field: Field, value: &st
             row.slug = value.to_string();
             "slug"
         }
+        Field::Input => return Err(Error::Invalid("changing the input moves the notes to another source".to_string())),
     };
 
     let mut prov = row.provenance();

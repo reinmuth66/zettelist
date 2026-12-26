@@ -14,7 +14,7 @@
 | 計画 | 中身 |
 |---|---|
 | 4a (この文書) | `Job::RegisterSource`、Crossref、国立国会図書館サーチ、openBD、Google Books、arXiv、ページのメタデータ、slug の規則と重なりの確認、TUI の出典の提案 (採用、`o`、題、著者、年、slug の手直し) |
-| 4b (後で) | lindera で漢字の名前の読みを取る。レビューの「直す」で元の値 (`input`) を書き換え、新しい ID の Source を作って Cites を付け替える |
+| 4b (2026-12-26、`2026-12-26-source-input-edit-design.md`) | レビューの「直す」で元の値 (`input`) を書き換え、新しい ID の Source を作って Cites を付け替える。lindera で漢字の名前の読みを取るのは見送った |
 
 slug は著者の姓をローマ字にして作るので、漢字の名前は読みが要る。4a では、読みの取れない日本人の名前は slug を空にして `*` を付け、利用者がレビューの `c` で slug を打つ。読みが取れないのは次の 3 つ。
 

@@ -68,7 +68,7 @@ fn existing(og: &Omnigraph, node: &str, slug: &str) -> Result<Option<(String, St
 }
 
 /// `2026-11-20T01:00:00.000Z` / `2026-11-20T01:00:00` の両方の形を UTC の日時として読む。
-fn parse_created(s: &str) -> Option<NaiveDateTime> {
+pub(crate) fn parse_created(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f").ok()
 }
 
@@ -120,7 +120,7 @@ fn provisional_source_of_literature(og: &Omnigraph, slug: &str) -> Result<Option
 }
 
 /// 出典の指定から、Cites の宛先の Source の ID と、新しく作る Source の行 (あれば) を決める。
-fn resolve_source(og: &Omnigraph, raw: &str) -> Result<(String, Option<Value>), Error> {
+pub(crate) fn resolve_source(og: &Omnigraph, raw: &str) -> Result<(String, Option<Value>), Error> {
     let not_registered = || Error::Invalid(format!("source '{raw}' is not registered"));
     match SourceRef::parse(raw) {
         SourceRef::Slug(slug) => {
@@ -158,15 +158,16 @@ pub fn write_note(og: &Omnigraph, note: &NewNote) -> Result<Written, Error> {
     if note.body.trim().is_empty() {
         return Err(Error::Invalid("the body is empty".to_string()));
     }
+    let created = note.created.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    // load は merge (同じ slug なら上書き) なので、空き slug の探索から load まで排他にする。
+    // 同じ秒に書く別の zl や worker の再実行が、同じ slug を選んで先のノートを消さないため。
+    // 出典の確認もロックの中で行う。`relink` が確認のあとに出典を消すと、load が通らないため。
+    let _lock = lock_file(&og.write_lock())?;
     // 出典の確認を先にして、登録されていない出典なら何も書かない
     let source = match &note.source {
         Some(raw) => Some(resolve_source(og, raw)?),
         None => None,
     };
-    let created = note.created.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    // load は merge (同じ slug なら上書き) なので、空き slug の探索から load まで排他にする。
-    // 同じ秒に書く別の zl や worker の再実行が、同じ slug を選んで先のノートを消さないため。
-    let _lock = lock_file(&og.write_lock())?;
     let slug = match find_slot(og, note, &created)? {
         Slot::Free(slug) => slug,
         Slot::Done(written) => return Ok(written),

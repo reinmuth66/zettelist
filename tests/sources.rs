@@ -546,3 +546,57 @@ fn video_without_author_or_date_uses_site_and_accessed_year() {
     assert_eq!(rev.kind, "video");
     assert_eq!(rev.provenance().get("year").map(String::as_str), Some("accessed*"));
 }
+
+#[test]
+fn register_drops_result_when_source_was_relinked_during_fetch() {
+    struct RelinkingFetch {
+        og: Omnigraph,
+        state: std::path::PathBuf,
+    }
+
+    impl Fetch for RelinkingFetch {
+        fn get(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<Option<String>, Error> {
+            zettelist::relink::relink(
+                &self.og,
+                &self.state.join("review.json"),
+                &self.state.join("review.lock"),
+                "isbn:9784774142043",
+                "1706.03762",
+            )?;
+            Ok(Some(include_str!("fixtures/biblio/ndl_9784774142043.xml").to_string()))
+        }
+    }
+
+    let s = TestServer::start();
+    let og = s.og();
+    provisional_source(&og, "isbn:9784774142043", "978-4-7741-4204-3");
+    let fetch = RelinkingFetch { og: s.og(), state: s.state_dir().to_path_buf() };
+    let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    sources::register(&og, &fetch, None, "isbn:9784774142043", today, &s.state_dir().join("review.lock")).unwrap();
+
+    assert!(sources::read(&og, "main", "arxiv:1706.03762").unwrap().is_some());
+    assert!(sources::read(&og, "review", "isbn:9784774142043").unwrap().is_none());
+}
+
+#[test]
+fn register_succeeds_when_lookup_fails_for_a_source_that_is_gone() {
+    struct DeletingFetch(Omnigraph);
+
+    impl Fetch for DeletingFetch {
+        fn get(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<Option<String>, Error> {
+            self.0.mutate(
+                "main",
+                "query d($id: String) { delete Source where id = $id }",
+                json!({ "id": "doi:10.1234/typo" }),
+            )?;
+            Ok(None)
+        }
+    }
+
+    let s = TestServer::start();
+    let og = s.og();
+    provisional_source(&og, "doi:10.1234/typo", "10.1234/typo");
+    let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    let lock = s.state_dir().join("review.lock");
+    sources::register(&og, &DeletingFetch(s.og()), None, "doi:10.1234/typo", today, &lock).unwrap();
+}

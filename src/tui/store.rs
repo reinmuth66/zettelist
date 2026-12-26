@@ -4,6 +4,7 @@ use crate::omnigraph::Omnigraph;
 use crate::ops::{self, Done, WriteOutcome};
 use crate::paths::Paths;
 use crate::queue::{Entry, Queue};
+use crate::relink::Relinked;
 use crate::review::{self, Decision, HubSummary, Proposal, Rehubbed, ReviewState, Summary};
 use crate::sources::{self, FetchState, Field};
 use crate::Ctx;
@@ -96,6 +97,7 @@ pub trait Store {
     fn rehub(&mut self, key: &str, hub: &str) -> Result<Rehubbed, Error>;
     fn unrehub(&mut self, r: &Rehubbed) -> Result<(), Error>;
     fn edit_source(&mut self, id: &str, field: Field, value: &str) -> Result<(), Error>;
+    fn change_source_input(&mut self, id: &str, input: &str) -> Result<Done<Relinked>, Error>;
     fn fetch_states(&mut self) -> Result<HashMap<String, FetchState>, Error>;
     fn merge(&mut self) -> Result<Done<Summary>, Error>;
     fn failed(&mut self) -> Result<Vec<Entry>, Error>;
@@ -615,6 +617,10 @@ impl Store for CtxStore {
         sources::edit(&self.ctx.og, &self.ctx.paths.review_lock(), id, field, value)
     }
 
+    fn change_source_input(&mut self, id: &str, input: &str) -> Result<Done<Relinked>, Error> {
+        ops::change_source_input(&self.ctx, id, input)
+    }
+
     fn fetch_states(&mut self) -> Result<HashMap<String, FetchState>, Error> {
         sources::fetch_states(&self.ctx.queue)
     }
@@ -668,6 +674,8 @@ pub struct FakeStore {
     pub source_edits: Vec<(String, Field, String)>,
     pub write_result: Option<Result<Done<WriteOutcome>, Error>>,
     pub edit_source_result: Option<Result<(), Error>>,
+    pub source_inputs: Vec<(String, String)>,
+    pub change_source_input_result: Option<Result<Done<Relinked>, Error>>,
     pub fail_with: Option<Error>,
     pub defer_background: bool,
     pub pending_bg: Vec<BgResult>,
@@ -868,6 +876,12 @@ impl Store for FakeStore {
         Ok(())
     }
 
+    fn change_source_input(&mut self, id: &str, input: &str) -> Result<Done<Relinked>, Error> {
+        self.check_err("change_source_input")?;
+        self.source_inputs.push((id.to_string(), input.to_string()));
+        self.change_source_input_result.take().expect("change_source_input_result を入れてから呼ぶ")
+    }
+
     fn edit_source(&mut self, id: &str, field: Field, value: &str) -> Result<(), Error> {
         self.check_err("edit_source")?;
         self.source_edits
@@ -889,6 +903,7 @@ impl Store for FakeStore {
                         }
                         Field::Year => row.year = value.parse().ok(),
                         Field::Slug => row.slug = value.to_string(),
+                        Field::Input => panic!("input は change_source_input で直す"),
                     }
                     *changed = true;
                 }
@@ -986,6 +1001,9 @@ impl Store for std::rc::Rc<std::cell::RefCell<FakeStore>> {
     fn unrehub(&mut self, r: &Rehubbed) -> Result<(), Error> { self.borrow_mut().unrehub(r) }
     fn edit_source(&mut self, id: &str, field: Field, value: &str) -> Result<(), Error> {
         self.borrow_mut().edit_source(id, field, value)
+    }
+    fn change_source_input(&mut self, id: &str, input: &str) -> Result<Done<Relinked>, Error> {
+        self.borrow_mut().change_source_input(id, input)
     }
     fn fetch_states(&mut self) -> Result<HashMap<String, FetchState>, Error> {
         self.borrow_mut().fetch_states()
@@ -1138,6 +1156,9 @@ mod tests {
         fn unrehub(&mut self, r: &Rehubbed) -> Result<(), Error> { self.inner.unrehub(r) }
         fn edit_source(&mut self, id: &str, field: Field, value: &str) -> Result<(), Error> {
             self.inner.edit_source(id, field, value)
+        }
+        fn change_source_input(&mut self, id: &str, input: &str) -> Result<Done<Relinked>, Error> {
+            self.inner.change_source_input(id, input)
         }
         fn fetch_states(&mut self) -> Result<HashMap<String, FetchState>, Error> {
             self.inner.fetch_states()

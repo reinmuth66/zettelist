@@ -11,6 +11,7 @@ pub mod ops;
 pub mod paths;
 pub mod propose;
 pub mod queue;
+pub mod relink;
 pub mod review;
 pub mod skill;
 pub mod source_ref;

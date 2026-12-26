@@ -114,14 +114,14 @@ pub struct HubPicker {
 }
 
 pub struct SourceFieldPicker {
-    pub fields: [Field; 4],
+    pub fields: [Field; 5],
     pub cursor: usize,
 }
 
 impl SourceFieldPicker {
     fn new() -> Self {
         Self {
-            fields: [Field::Title, Field::Author, Field::Year, Field::Slug],
+            fields: [Field::Title, Field::Author, Field::Year, Field::Slug, Field::Input],
             cursor: 0,
         }
     }
@@ -1433,6 +1433,7 @@ impl App {
                     Field::Author => row.author.clone().unwrap_or_default(),
                     Field::Year => row.year.map(|y| y.to_string()).unwrap_or_default(),
                     Field::Slug => row.slug.clone(),
+                    Field::Input => row.input.clone(),
                 };
                 self.source_edit = Some(SourceEdit {
                     id: row.id.clone(),
@@ -1457,6 +1458,10 @@ impl App {
                 else {
                     return;
                 };
+                if field == Field::Input {
+                    self.change_source_input(&id, &value);
+                    return;
+                }
                 match self.store.edit_source(&id, field, &value) {
                     Ok(()) => {
                         self.source_edit = None;
@@ -1479,23 +1484,48 @@ impl App {
         }
     }
 
+    /// 出典の元の値を直す。通れば出典の ID が変わるので、取り消しの履歴は捨てる。
+    fn change_source_input(&mut self, id: &str, input: &str) {
+        match self.store.change_source_input(id, input) {
+            Ok(done) => {
+                self.source_edit = None;
+                self.review_undo.clear();
+                self.review_redo.clear();
+                self.review_focus_key = Some(format!("source:{}", done.value.id));
+                self.show_done(
+                    format!("Source changed ({} notes)", done.value.notes),
+                    [done.queue_warning, done.worker_warning],
+                );
+                self.reload_review();
+            }
+            Err(e) => self.set_error(e.to_string()),
+        }
+    }
+
+    /// 済んだ操作の文を出す。後処理の警告があれば、つないでエラーとして出す。
+    fn show_done(&mut self, mut msg: String, warnings: [Option<String>; 2]) {
+        let has_warning = warnings.iter().any(Option::is_some);
+        for w in warnings.into_iter().flatten() {
+            msg.push_str(" / ");
+            msg.push_str(&w);
+        }
+        if has_warning {
+            self.set_error(msg);
+        } else {
+            self.set_info(msg);
+        }
+    }
+
     fn handle_confirm_merge_key(&mut self, key: KeyEvent) {
         self.confirm_merge = false;
         if matches!((key.code, key.modifiers), (KeyCode::Char('y'), KeyModifiers::NONE)) {
             match self.store.merge() {
                 Ok(done) => {
                     let s = done.value;
-                    let mut msg = format!("Merged ({} sources, {} links, {} hubs)", s.sources, s.links, s.hubs);
-                    let has_warning = done.queue_warning.is_some() || done.worker_warning.is_some();
-                    for w in [done.queue_warning, done.worker_warning].into_iter().flatten() {
-                        msg.push_str(" / ");
-                        msg.push_str(&w);
-                    }
-                    if has_warning {
-                        self.set_error(msg);
-                    } else {
-                        self.set_info(msg);
-                    }
+                    self.show_done(
+                        format!("Merged ({} sources, {} links, {} hubs)", s.sources, s.links, s.hubs),
+                        [done.queue_warning, done.worker_warning],
+                    );
                     self.review_undo.clear();
                     self.review_redo.clear();
                     self.reload_review();
@@ -3615,7 +3645,7 @@ mod tests {
         // c → 項目の一覧 (title, author, year, slug)
         app.on_key(key('c'));
         let picker = app.source_field_picker().expect("field picker should open");
-        assert_eq!(picker.fields, [Field::Title, Field::Author, Field::Year, Field::Slug]);
+        assert_eq!(picker.fields, [Field::Title, Field::Author, Field::Year, Field::Slug, Field::Input]);
         assert_eq!(picker.cursor, 0);
 
         // slug を選んで Enter → 入力欄 (今の値が入っている)
@@ -3655,6 +3685,66 @@ mod tests {
         assert!(st.calls.iter().any(|c| c == "review_reload"));
         assert!(!st.calls.iter().any(|c| c == "decide"));
         assert!(app.current_decision().is_none());
+    }
+
+    #[test]
+    fn change_input_on_source_moves_to_the_new_source() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let raw = FakeStore {
+            proposals: vec![
+                source_proposal("isbn:9780000000001", "", false),
+                source_proposal("isbn:9780000000002", "", false),
+            ],
+            ..Default::default()
+        };
+        let store = Rc::new(RefCell::new(raw));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        app.on_key(key('r'));
+        store.borrow_mut().calls.clear();
+
+        app.on_key(key('c'));
+        for _ in 0..4 {
+            app.on_key(key('j'));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let edit = app.source_edit().expect("edit input should open");
+        assert_eq!((edit.field, edit.input.text()), (Field::Input, "978-4-7741-4204-3"));
+
+        // Invalid → 入力欄を閉じずに理由を出す
+        store.borrow_mut().change_source_input_result =
+            Some(Err(Error::Invalid("source 'x' is not registered".into())));
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "x");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.source_edit().is_some());
+        assert_eq!(app.message(), Some("source 'x' is not registered"));
+
+        // 通れば入力欄を閉じ、読み直して新しい出典に合わせる (先頭の出典が並びの後ろへ移る)
+        store.borrow_mut().change_source_input_result = Some(Ok(Done {
+            value: crate::relink::Relinked { id: "isbn:9780000000003".into(), notes: 2, created: true },
+            queue_warning: None,
+            worker_warning: None,
+        }));
+        store.borrow_mut().proposals = vec![
+            source_proposal("isbn:9780000000002", "", false),
+            source_proposal("isbn:9780000000003", "", false),
+        ];
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "9780000000003");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.source_edit().is_none());
+        assert_eq!(app.message(), Some("Source changed (2 notes)"));
+        assert_eq!(app.message_kind(), Some(MessageKind::Info));
+        assert_eq!(app.review_cursor(), 1);
+        let st = store.borrow();
+        assert_eq!(
+            st.source_inputs.last(),
+            Some(&("isbn:9780000000001".to_string(), "9780000000003".to_string()))
+        );
+        assert!(st.source_edits.is_empty());
+        assert!(st.calls.iter().any(|c| c == "review_reload"));
     }
 
     #[test]
