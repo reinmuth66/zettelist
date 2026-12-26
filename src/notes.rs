@@ -68,7 +68,7 @@ fn existing(og: &Omnigraph, node: &str, slug: &str) -> Result<Option<(String, St
 }
 
 /// `2026-11-20T01:00:00.000Z` / `2026-11-20T01:00:00` の両方の形を UTC の日時として読む。
-fn parse_created(s: &str) -> Option<NaiveDateTime> {
+pub(crate) fn parse_created(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f").ok()
 }
 
@@ -120,7 +120,7 @@ fn provisional_source_of_literature(og: &Omnigraph, slug: &str) -> Result<Option
 }
 
 /// 出典の指定から、Cites の宛先の Source の ID と、新しく作る Source の行 (あれば) を決める。
-fn resolve_source(og: &Omnigraph, raw: &str) -> Result<(String, Option<Value>), Error> {
+pub(crate) fn resolve_source(og: &Omnigraph, raw: &str) -> Result<(String, Option<Value>), Error> {
     let not_registered = || Error::Invalid(format!("source '{raw}' is not registered"));
     match SourceRef::parse(raw) {
         SourceRef::Slug(slug) => {

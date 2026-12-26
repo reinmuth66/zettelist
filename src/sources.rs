@@ -187,6 +187,11 @@ pub fn register(
     // review 側で利用者が手直しした項目 (`user`) を残して書く。
     let _lock = crate::review::lock_review(review_lock)?;
     ensure_review(og)?;
+    // 取得の間に、別の出典へ直されて消えたか、登録が済んでいたら書かない。
+    // 消えた Source を review に書くと、次の apply で main に戻ってしまう
+    if read(og, MAIN, id)?.is_none_or(|r| !r.slug.is_empty()) {
+        return Ok(());
+    }
     let taken = used_slugs(og, id)?;
 
     let slug_word = if let Some(s) = found.surname.as_deref() {
