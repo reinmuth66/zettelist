@@ -100,7 +100,6 @@ impl WriteForm {
 enum PromoteState {
     Title {
         from: Vec<(NoteKind, String)>,
-        items: Vec<InboxItem>,
         input: LineInput,
     },
     Editing {
@@ -1484,20 +1483,18 @@ impl App {
     }
 
     fn open_promote_title(&mut self) {
-        let items: Vec<InboxItem> = self
+        let from: Vec<(NoteKind, String)> = self
             .inbox
             .iter()
             .filter(|i| self.is_selected(i))
-            .cloned()
+            .map(|i| (i.kind, i.slug.clone()))
             .collect();
-        if items.is_empty() {
+        if from.is_empty() {
             return;
         }
-        let from = items.iter().map(|i| (i.kind, i.slug.clone())).collect();
         self.pending_key = None;
         self.promote = Some(PromoteState::Title {
             from,
-            items,
             input: LineInput::new(""),
         });
     }
@@ -1509,14 +1506,14 @@ impl App {
                 None
             }
             KeyCode::Enter => {
-                let Some(PromoteState::Title { from, items, input }) = self.promote.take() else {
+                let Some(PromoteState::Title { from, input }) = self.promote.take() else {
                     return None;
                 };
                 let title = input.text().trim().to_string();
                 if title.is_empty() {
                     return None;
                 }
-                let draft = draft::build_with_body(&items, self.saved_promote_body.as_deref());
+                let draft = draft::build(self.saved_promote_body.as_deref());
                 self.promote = Some(PromoteState::Editing { from, title });
                 Some(Effect::Edit { draft })
             }
@@ -2486,9 +2483,12 @@ mod tests {
         app.on_key(key('i'));
         type_text(&mut app, "小さいノート");
         let eff = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(eff, Some(Effect::Edit { .. })));
+        let Some(Effect::Edit { draft }) = eff else {
+            panic!("expected Edit");
+        };
+        assert_eq!(draft, "");
 
-        app.finish_promote(Ok("本文\n# ---- everything below this line is removed on save ----".to_string()));
+        app.finish_promote(Ok("# 見出し\n本文".to_string()));
         let st = store.borrow();
         assert!(st.calls.iter().any(|c| c == "promote"));
         assert_eq!(st.promoted.len(), 1);
@@ -2500,9 +2500,27 @@ mod tests {
             ]
         );
         assert_eq!(st.promoted[0].title, "小さいノート");
-        assert_eq!(st.promoted[0].body, "本文");
+        assert_eq!(st.promoted[0].body, "# 見出し\n本文");
         assert!(!app.is_selected(&app.inbox()[0]));
         assert!(app.message().is_some_and(|m| m.contains("Promoted")));
+    }
+
+    #[test]
+    fn whitespace_only_body_cancels_promotion() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let store = Rc::new(RefCell::new(three_store()));
+        let mut app = App::new(Box::new(Rc::clone(&store)), settings());
+        app.on_key(key(' '));
+        app.on_key(key('i'));
+        type_text(&mut app, "題");
+        let eff = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(eff, Some(Effect::Edit { .. })));
+
+        app.finish_promote(Ok("   \n\t  ".to_string()));
+        assert!(store.borrow().promoted.is_empty());
+        assert_eq!(app.message(), Some("Promotion cancelled"));
     }
 
     #[test]
@@ -3011,15 +3029,14 @@ mod tests {
             app.message()
         );
 
-        // 同じ昇格をやり直すと、目印の文の代わりに残した本文が先頭に入る
+        // 同じ昇格をやり直すと、残した本文だけが入る
         app.on_key(key('i'));
         app.on_key(key('題'));
         let eff = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let Effect::Edit { draft } = eff.unwrap() else {
             panic!("expected Edit");
         };
-        assert!(draft.starts_with("残すべき本文\n"), "draft={draft}");
-        assert!(!draft.contains("(write the permanent note here)"), "draft={draft}");
+        assert_eq!(draft, "残すべき本文");
 
         // 成功したら捨てられる
         store.borrow_mut().fail_with = None;
@@ -3033,7 +3050,7 @@ mod tests {
         let Effect::Edit { draft: draft2 } = eff2.unwrap() else {
             panic!("expected Edit");
         };
-        assert!(draft2.starts_with("(write the permanent note here)\n"), "draft2={draft2}");
+        assert_eq!(draft2, "");
     }
 
     #[test]
